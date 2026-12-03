@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Thống Kê Sản Lượng & Tiến Độ PM2</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="desktop-shell">
+    <!-- Top Application Bar -->
+    <header class="topbar no-print">
+      <div class="topbar-brand">
+        <div class="brand-badge">PM2</div>
+        <div>
+          <h1>THỐNG KÊ SẢN LƯỢNG &amp; TIẾN ĐỘ PM2</h1>
+          <p class="brand-sub" id="lblSourceMeta">Chưa nạp file dữ liệu nguồn (<code>save file xuat PM vao day.xls</code>)</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <input id="fileInput" type="file" accept=".xls,.xlsx,.xlsm,.xlsb" hidden />
+        <button type="button" id="btnChooseFile" class="btn btn-primary">
+          <span class="btn-icon">📂</span> Chọn file xuất PM (.xls)
+        </button>
+        <button type="button" id="btnCopyTable" class="btn btn-outline" disabled>
+          <span class="btn-icon">📋</span> Copy bảng
+        </button>
+        <button type="button" id="btnExportXlsx" class="btn btn-outline" disabled>
+          <span class="btn-icon">📊</span> Xuất Excel
+        </button>
+        <button type="button" id="btnPrint" class="btn btn-outline" disabled>
+          <span class="btn-icon">🖨️</span> In / PDF
+        </button>
+      </div>
+    </header>
+
+    <!-- Control & Settings Bar -->
+    <section class="control-bar no-print" aria-label="Thiết lập thống kê">
+      <div class="drop-pill" id="dropZone" tabindex="0" role="button" aria-label="Kéo thả file Excel vào đây hoặc bấm để chọn">
+        <span class="drop-icon">⬆️</span>
+        <span id="dropZoneText">Kéo &amp; thả file <strong>save file xuat PM vao day.xls</strong> vào đây hoặc bấm <strong>Chọn file</strong></span>
+      </div>
+
+      <div class="settings-group">
+        <label class="setting-field">
+          <span>Kế hoạch SL tháng (kg)</span>
+          <input id="inpMonthlyTarget" type="text" value="21.000.000" inputmode="numeric" />
+        </label>
+
+        <label class="setting-field">
+          <span>Tính đến ngày</span>
+          <select id="selCutoffDay" disabled></select>
+        </label>
+
+        <label class="setting-field">
+          <span>Máy SX</span>
+          <select id="selMachineFilter" disabled>
+            <option value="ALL">Tất cả</option>
+          </select>
+        </label>
+
+        <div class="tab-switcher" role="tablist" aria-label="Chế độ xem">
+          <button type="button" class="tab-btn active" data-tab="report" role="tab" aria-selected="true">Bảng tổng hợp</button>
+          <button type="button" class="tab-btn" data-tab="analytics" role="tab" aria-selected="false">Biểu đồ &amp; Phân loại</button>
+          <button type="button" class="tab-btn" data-tab="audit" role="tab" aria-selected="false">Chi tiết chia ca / qua ngày</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Empty State -->
+    <section id="emptyState" class="empty-state no-print">
+      <div class="empty-card">
+        <div class="empty-hero">📑</div>
+        <h2>Nạp file dữ liệu PM để tổng hợp tự động</h2>
+        <p>
+          Chọn hoặc kéo thả file <code>save file xuat PM vao day.xls</code> (hoặc file <code>.xlsx</code> / <code>.xlsm</code> tương đương).
+          Phần mềm tự động xử lý đúng logic của <code>1.Loc SL.xlsm</code>:
+        </p>
+        <ul class="empty-features">
+          <li>Quy đổi ngày sản xuất thực theo mốc <strong>07:00 SA</strong> (00:00–06:59 SA tính vào ngày hôm trước).</li>
+          <li>Tách sản lượng theo tỷ lệ <strong>Ghi chú Ca</strong> (VD: <code>30A2+70B2</code>, <code>35B2+65C2</code>), tự động lùi ngày cho ca trước khi <code>CA = 1</code>.</li>
+          <li>Phân tách <strong>Xeo</strong> (<code>MEDIUM</code>) và <strong>Màu</strong> (<code>TESTLINER</code>) theo từng ca <strong>A2, B2, C2</strong>.</li>
+          <li>Tính đầy đủ <strong>TĐ SL</strong>, <strong>TĐ TG</strong>, <strong>SL lũy kế chênh lệch</strong>, <strong>Tỷ lệ hoàn thành kế hoạch</strong> và <strong>% tăng/giảm theo ngày</strong>.</li>
+        </ul>
+        <button type="button" id="btnEmptyChoose" class="btn btn-primary btn-lg">
+          📂 Chọn file <code>save file xuat PM vao day.xls</code>
+        </button>
+      </div>
+    </section>
+
+    <!-- Main Report Tab -->
+    <main id="reportView" class="report-view hidden">
+      <!-- Quick KPI Summary Strip (Desktop Bonus) -->
+      <section class="kpi-strip no-print" id="kpiStrip"></section>
+
+      <!-- Official Report Card (Matches SL PM2 Layout) -->
+      <section class="sheet-card">
+        <div class="sheet-header-row">
+          <h2 id="reportTitle" class="report-title">SẢN LƯỢNG PM2 11/2026</h2>
+          <div class="sheet-meta-badges no-print" id="sheetMetaBadges"></div>
+        </div>
+
+        <div class="table-scroll">
+          <table id="pm2Table" class="pm2-table">
+            <thead>
+              <!-- Row 3 in Excel -->
+              <tr class="hdr-row-1">
+                <th rowspan="2" class="col-day-left">Ngày</th>
+                <th colspan="3" class="hdr-ca">SL Ca A2</th>
+                <th colspan="3" class="hdr-ca">SL Ca B2</th>
+                <th colspan="3" class="hdr-ca">SL Ca C2</th>
+                <th rowspan="2" class="hdr-total-sl">Tổng SL</th>
+                <th rowspan="2" class="hdr-gray">Tổng Xeo</th>
+                <th rowspan="2" class="hdr-gray">Tổng màu</th>
+                <th rowspan="2" class="col-day-right">Ngày</th>
+                <th rowspan="2" class="hdr-td">TĐ SL</th>
+                <th rowspan="2" class="hdr-td">TĐ TG</th>
+                <th class="hdr-kpi-label" id="hdrDiffLabel">SL lũy kế chênh lệch so với kế hoạch đến ngày 30</th>
+                <th class="hdr-kpi-label" id="hdrPctLabel">Tỷ lệ hoàn thành kế hoạch đến ngày 30</th>
+                <th colspan="2" class="hdr-kpi-label">Kế hoạch<br />SL/ngày</th>
+              </tr>
+              <!-- Row 4 in Excel -->
+              <tr class="hdr-row-2">
+                <th class="hdr-sub">Xeo</th>
+                <th class="hdr-sub">Màu</th>
+                <th class="hdr-sub hdr-sub-total">Tổng</th>
+                <th class="hdr-sub">Xeo</th>
+                <th class="hdr-sub">Màu</th>
+                <th class="hdr-sub hdr-sub-total">Tổng</th>
+                <th class="hdr-sub">Xeo</th>
+                <th class="hdr-sub">Màu</th>
+                <th class="hdr-sub hdr-sub-total">Tổng</th>
+                <th class="kpi-box kpi-diff" id="kpiDiffVal">-</th>
+                <th class="kpi-box kpi-rate" id="kpiRateVal">-</th>
+                <th colspan="2" class="kpi-box kpi-target" id="kpiTargetVal">-</th>
+              </tr>
+            </thead>
+            <tbody id="pm2Tbody"></tbody>
+            <tfoot id="pm2Tfoot"></tfoot>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- Analytics Tab -->
+    <section id="analyticsView" class="analytics-view hidden no-print">
+      <div class="analytics-grid">
+        <div class="panel-card span-2">
+          <div class="panel-head">
+            <h3>Biểu đồ sản lượng theo ngày so với kế hoạch/ngày</h3>
+            <span class="panel-hint" id="chartDailyHint"></span>
+          </div>
+          <div id="dailyChartWrap" class="chart-wrap"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-head">
+            <h3>Cơ cấu sản lượng theo Ca (A2 / B2 / C2)</h3>
+          </div>
+          <div id="shiftSummaryWrap"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-head">
+            <h3>Thống kê theo Loại giấy &amp; Định lượng</h3>
+          </div>
+          <div id="gradeBreakdownWrap" class="mini-table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Audit / Verification Tab -->
+    <section id="auditView" class="audit-view hidden no-print">
+      <div class="panel-card">
+        <div class="panel-head audit-head">
+          <div>
+            <h3>Đối soát dữ liệu nguồn (Chia ca % &amp; Cuộn 00:00–06:59 SA chuyển ngày)</h3>
+            <p class="panel-hint">Kiểm tra các cuộn đặc biệt hoặc lọc theo ngày sản xuất thực để đối chiếu với file Excel gốc.</p>
+          </div>
+          <div class="audit-filters">
+            <select id="selAuditMode">
+              <option value="special">Chỉ hiện cuộn chia % hoặc chuyển ngày</option>
+              <option value="split">Chỉ hiện cuộn chia % (VD: 30A2+70B2)</option>
+              <option value="early">Chỉ hiện cuộn 00:00–06:59 SA (lùi ngày)</option>
+              <option value="all">Tất cả cuộn hợp lệ (tối đa 500 dòng)</option>
+            </select>
+            <select id="selAuditDay">
+              <option value="ALL">Tất cả các ngày</option>
+            </select>
+          </div>
+        </div>
+        <div id="auditTableWrap" class="audit-table-wrap"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="./libs/xlsx.full.min.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
