@@ -86,6 +86,10 @@ code {
   flex-shrink: 0;
 }
 
+.brand-badge.pm1 {
+  background: linear-gradient(135deg, #0f766e, #10b981);
+}
+
 .topbar-brand h1 {
   margin: 0;
   font-size: 18px;
@@ -307,8 +311,8 @@ code {
 /* Desktop Quick KPI Strip */
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(170px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(4, minmax(190px, 1fr));
+  gap: 12px;
   margin-bottom: 12px;
 }
 
@@ -604,7 +608,7 @@ code {
 /* Analytics & Audit Tabs */
 .analytics-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: 1.3fr 1fr;
   gap: 14px;
 }
 
@@ -680,6 +684,23 @@ code {
 .data-table th.num {
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.data-table tfoot td {
+  background: #f8fafc;
+  font-weight: 700;
+  border-top: 2px solid #cbd5e1;
+  border-bottom: none;
+}
+
+.text-thin {
+  color: #0369a1;
+  font-weight: 600;
+}
+
+.text-thick {
+  color: #92400e;
+  font-weight: 600;
 }
 
 .audit-head {

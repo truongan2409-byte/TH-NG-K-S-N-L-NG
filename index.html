@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Thống Kê Sản Lượng & Tiến Độ PM2</title>
+  <title>Thống Kê Sản Lượng & Tiến Độ PM1 / PM2</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -11,10 +11,10 @@
     <!-- Top Application Bar -->
     <header class="topbar no-print">
       <div class="topbar-brand">
-        <div class="brand-badge">PM2</div>
+        <div class="brand-badge" id="brandBadge">PM</div>
         <div>
-          <h1>THỐNG KÊ SẢN LƯỢNG &amp; TIẾN ĐỘ PM2</h1>
-          <p class="brand-sub" id="lblSourceMeta">Chưa nạp file dữ liệu nguồn (<code>save file xuat PM vao day.xls</code>)</p>
+          <h1 id="appMainTitle">THỐNG KÊ SẢN LƯỢNG &amp; TIẾN ĐỘ PM1 / PM2</h1>
+          <p class="brand-sub" id="lblSourceMeta">Chưa nạp file dữ liệu nguồn (tự động nhận diện PM1 hoặc PM2 từ nội dung file Excel)</p>
         </div>
       </div>
 
@@ -39,7 +39,7 @@
     <section class="control-bar no-print" aria-label="Thiết lập thống kê">
       <div class="drop-pill" id="dropZone" tabindex="0" role="button" aria-label="Kéo thả file Excel vào đây hoặc bấm để chọn">
         <span class="drop-icon">⬆️</span>
-        <span id="dropZoneText">Kéo &amp; thả file <strong>save file xuat PM vao day.xls</strong> vào đây hoặc bấm <strong>Chọn file</strong></span>
+        <span id="dropZoneText">Kéo &amp; thả file xuất PM (<strong>PM1</strong> hoặc <strong>PM2</strong>) vào đây hoặc bấm <strong>Chọn file</strong></span>
       </div>
 
       <div class="settings-group">
@@ -54,9 +54,11 @@
         </label>
 
         <label class="setting-field">
-          <span>Máy SX</span>
-          <select id="selMachineFilter" disabled>
-            <option value="ALL">Tất cả</option>
+          <span>Nhà máy</span>
+          <select id="selFactoryOverride" disabled>
+            <option value="AUTO">Tự nhận diện</option>
+            <option value="PM1">PM1 (A / B / C)</option>
+            <option value="PM2">PM2 (A2 / B2 / C2)</option>
           </select>
         </label>
 
@@ -72,26 +74,26 @@
     <section id="emptyState" class="empty-state no-print">
       <div class="empty-card">
         <div class="empty-hero">📑</div>
-        <h2>Nạp file dữ liệu PM để tổng hợp tự động</h2>
+        <h2>Nạp file dữ liệu PM1 hoặc PM2 để tổng hợp tự động</h2>
         <p>
-          Chọn hoặc kéo thả file <code>save file xuat PM vao day.xls</code> (hoặc file <code>.xlsx</code> / <code>.xlsm</code> tương đương).
-          Phần mềm tự động xử lý đúng logic của <code>1.Loc SL.xlsm</code>:
+          Chọn hoặc kéo thả bất kỳ file Excel xuất từ phần mềm (<code>.xls</code> / <code>.xlsx</code> / <code>.xlsm</code>).
+          Phần mềm tự nhận diện dữ liệu thuộc <strong>PM1</strong> hay <strong>PM2</strong> không phụ thuộc tên file:
         </p>
         <ul class="empty-features">
+          <li><strong>Tự nhận diện nhà máy:</strong> Phân biệt <strong>PM1</strong> (Ca <code>A, B, C</code> / cột CA <code>CA1, CA2, CA3</code>) và <strong>PM2</strong> (Ca <code>A2, B2, C2</code> / cột CA <code>1, 2, 3</code>).</li>
           <li>Quy đổi ngày sản xuất thực theo mốc <strong>07:00 SA</strong> (00:00–06:59 SA tính vào ngày hôm trước).</li>
-          <li>Tách sản lượng theo tỷ lệ <strong>Ghi chú Ca</strong> (VD: <code>30A2+70B2</code>, <code>35B2+65C2</code>), tự động lùi ngày cho ca trước khi <code>CA = 1</code>.</li>
-          <li>Phân tách <strong>Xeo</strong> (<code>MEDIUM</code>) và <strong>Màu</strong> (<code>TESTLINER</code>) theo từng ca <strong>A2, B2, C2</strong>.</li>
-          <li>Tính đầy đủ <strong>TĐ SL</strong>, <strong>TĐ TG</strong>, <strong>SL lũy kế chênh lệch</strong>, <strong>Tỷ lệ hoàn thành kế hoạch</strong> và <strong>% tăng/giảm theo ngày</strong>.</li>
+          <li>Tách sản lượng theo tỷ lệ <strong>Ghi chú Ca</strong> (VD: <code>30A+70B</code> hoặc <code>30A2+70B2</code>), tự động lùi ngày cho ca trước khi là ca 1 (<code>CA1</code> / <code>1</code>).</li>
+          <li>Thống kê đầy đủ <strong>Xeo / Màu</strong>, <strong>Giấy mỏng (≤125) / Giấy dày (&gt;125)</strong>, <strong>TĐ SL / TĐ TG</strong> (1 số thập phân) và tiến độ hoàn thành kế hoạch.</li>
         </ul>
         <button type="button" id="btnEmptyChoose" class="btn btn-primary btn-lg">
-          📂 Chọn file <code>save file xuat PM vao day.xls</code>
+          📂 Chọn file xuất PM (.xls / .xlsx)
         </button>
       </div>
     </section>
 
     <!-- Main Report Tab -->
     <main id="reportView" class="report-view hidden">
-      <!-- Quick KPI Summary Strip (Desktop Bonus) -->
+      <!-- Quick KPI Summary Strip (4 cards) -->
       <section class="kpi-strip no-print" id="kpiStrip"></section>
 
       <!-- Official Report Card (Matches SL PM2 Layout) -->
@@ -107,9 +109,9 @@
               <!-- Row 3 in Excel -->
               <tr class="hdr-row-1">
                 <th rowspan="2" class="col-day-left">Ngày</th>
-                <th colspan="3" class="hdr-ca">SL Ca A2</th>
-                <th colspan="3" class="hdr-ca">SL Ca B2</th>
-                <th colspan="3" class="hdr-ca">SL Ca C2</th>
+                <th colspan="3" class="hdr-ca" id="hdrCa1">SL Ca A2</th>
+                <th colspan="3" class="hdr-ca" id="hdrCa2">SL Ca B2</th>
+                <th colspan="3" class="hdr-ca" id="hdrCa3">SL Ca C2</th>
                 <th rowspan="2" class="hdr-total-sl">Tổng SL</th>
                 <th rowspan="2" class="hdr-gray">Tổng Xeo</th>
                 <th rowspan="2" class="hdr-gray">Tổng màu</th>
@@ -156,9 +158,9 @@
 
         <div class="panel-card">
           <div class="panel-head">
-            <h3>Cơ cấu sản lượng theo Ca (A2 / B2 / C2)</h3>
+            <h3 id="shiftSummaryTitle">Cơ cấu sản lượng theo Ca</h3>
           </div>
-          <div id="shiftSummaryWrap"></div>
+          <div id="shiftSummaryWrap" class="mini-table-wrap"></div>
         </div>
 
         <div class="panel-card">
@@ -181,7 +183,7 @@
           <div class="audit-filters">
             <select id="selAuditMode">
               <option value="special">Chỉ hiện cuộn chia % hoặc chuyển ngày</option>
-              <option value="split">Chỉ hiện cuộn chia % (VD: 30A2+70B2)</option>
+              <option value="split">Chỉ hiện cuộn chia %</option>
               <option value="early">Chỉ hiện cuộn 00:00–06:59 SA (lùi ngày)</option>
               <option value="all">Tất cả cuộn hợp lệ (tối đa 500 dòng)</option>
             </select>

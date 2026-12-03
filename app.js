@@ -2,18 +2,26 @@
 (() => {
   'use strict';
 
-  const STORAGE_TARGET_KEY = 'pm2_monthly_target_v1';
+  const LEGACY_TARGET_KEY = 'pm2_monthly_target_v1';
+  const TARGET_KEY_PREFIX = 'pm_stats_target_';
   const IDB_NAME = 'pm2_stats_desktop_db';
   const IDB_STORE = 'datasets';
   const IDB_KEY = 'latest_dataset';
-  const SHIFTS = ['A2', 'B2', 'C2'];
+  const THIN_GSM_MAX = 125;
+
+  const FACTORY_CONFIG = {
+    PM1: { id: 'PM1', shifts: ['A', 'B', 'C'] },
+    PM2: { id: 'PM2', shifts: ['A2', 'B2', 'C2'] },
+  };
 
   const state = {
     fileName: '',
     loadedAt: '',
     rows: [],
-    machines: [],
-    machineFilter: 'ALL',
+    detectedFactory: 'PM2',
+    factoryOverride: 'AUTO',
+    factory: 'PM2',
+    shifts: FACTORY_CONFIG.PM2.shifts,
     year: 2026,
     month: 11,
     daysInMonth: 30,
@@ -25,6 +33,8 @@
 
   // DOM Elements
   const el = {
+    brandBadge: document.getElementById('brandBadge'),
+    appMainTitle: document.getElementById('appMainTitle'),
     fileInput: document.getElementById('fileInput'),
     btnChooseFile: document.getElementById('btnChooseFile'),
     btnEmptyChoose: document.getElementById('btnEmptyChoose'),
@@ -36,7 +46,7 @@
     lblSourceMeta: document.getElementById('lblSourceMeta'),
     inpMonthlyTarget: document.getElementById('inpMonthlyTarget'),
     selCutoffDay: document.getElementById('selCutoffDay'),
-    selMachineFilter: document.getElementById('selMachineFilter'),
+    selFactoryOverride: document.getElementById('selFactoryOverride'),
     emptyState: document.getElementById('emptyState'),
     reportView: document.getElementById('reportView'),
     analyticsView: document.getElementById('analyticsView'),
@@ -44,6 +54,9 @@
     kpiStrip: document.getElementById('kpiStrip'),
     reportTitle: document.getElementById('reportTitle'),
     sheetMetaBadges: document.getElementById('sheetMetaBadges'),
+    hdrCa1: document.getElementById('hdrCa1'),
+    hdrCa2: document.getElementById('hdrCa2'),
+    hdrCa3: document.getElementById('hdrCa3'),
     hdrDiffLabel: document.getElementById('hdrDiffLabel'),
     hdrPctLabel: document.getElementById('hdrPctLabel'),
     kpiDiffVal: document.getElementById('kpiDiffVal'),
@@ -53,6 +66,7 @@
     pm2Tfoot: document.getElementById('pm2Tfoot'),
     dailyChartWrap: document.getElementById('dailyChartWrap'),
     chartDailyHint: document.getElementById('chartDailyHint'),
+    shiftSummaryTitle: document.getElementById('shiftSummaryTitle'),
     shiftSummaryWrap: document.getElementById('shiftSummaryWrap'),
     gradeBreakdownWrap: document.getElementById('gradeBreakdownWrap'),
     selAuditMode: document.getElementById('selAuditMode'),
@@ -87,6 +101,11 @@
     return `${pct}%`;
   }
 
+  function fmtPct1(ratio) {
+    if (!Number.isFinite(ratio)) return '';
+    return `${(ratio * 100).toFixed(1).replace('.', ',')}%`;
+  }
+
   function fmtPct2(ratio) {
     if (!Number.isFinite(ratio)) return '';
     return `${(ratio * 100).toFixed(2).replace('.', ',')}%`;
@@ -114,6 +133,27 @@
     const cleaned = String(val ?? '').replace(/[^\d]/g, '');
     const num = Number(cleaned);
     return Number.isFinite(num) && num > 0 ? num : 0;
+  }
+
+  function parseGsm(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    const s = String(raw ?? '').trim().replace(',', '.');
+    const m = s.match(/(\d+(?:\.\d+)?)/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function loadFactoryTarget(factoryId) {
+    const specific = Number(localStorage.getItem(TARGET_KEY_PREFIX + factoryId));
+    if (Number.isFinite(specific) && specific > 0) return specific;
+    if (factoryId === 'PM2') {
+      const legacy = Number(localStorage.getItem(LEGACY_TARGET_KEY));
+      if (Number.isFinite(legacy) && legacy > 0) return legacy;
+    }
+    return 21000000;
+  }
+
+  function saveFactoryTarget(factoryId, val) {
+    localStorage.setItem(TARGET_KEY_PREFIX + factoryId, String(val));
   }
 
   // Excel serial date (1900 date system) -> { year, month, day }
@@ -197,26 +237,73 @@
     return h % 24;
   }
 
+  // Parse CA column: supports 1, 2, 3 (PM2) AND CA1, CA2, CA3 (PM1)
+  function parseCaField(raw) {
+    const s = String(raw ?? '').trim().toUpperCase();
+    const m = s.match(/(\d+)/);
+    return {
+      caNum: m ? Number(m[1]) : 0,
+      hasCaPrefix: /^CA\s*\d+/.test(s),
+    };
+  }
+
+  // Parse Ghi chú Ca: supports A, B, C, 30A+70B (PM1) AND A2, B2, C2, 30A2+70B2 (PM2)
   function parseSplitShift(caNoteRaw) {
     const s = String(caNoteRaw ?? '').trim().toUpperCase();
     if (!s) return null;
 
-    if (SHIFTS.includes(s)) {
-      return { isSplit: false, shift: s };
+    let m = s.match(/^([ABC])(2)?$/);
+    if (m) {
+      return {
+        isSplit: false,
+        baseShift1: m[1],
+        baseShift2: '',
+        hasSuffix2: Boolean(m[2]),
+      };
     }
 
-    // Matches patterns like "30A2+70B2", "35B2+65C2", "5A2+95B2"
-    const m = s.match(/^(\d+(?:[.,]\d+)?)\s*([ABC]2)\s*\+\s*(\d+(?:[.,]\d+)?)\s*([ABC]2)$/);
+    m = s.match(/^(\d+(?:[.,]\d+)?)\s*([ABC])(2)?\s*\+\s*(\d+(?:[.,]\d+)?)\s*([ABC])(2)?$/);
     if (m) {
       return {
         isSplit: true,
         pct1: Number(m[1].replace(',', '.')),
-        shift1: m[2],
-        pct2: Number(m[3].replace(',', '.')),
-        shift2: m[4],
+        baseShift1: m[2],
+        baseShift2: m[5],
+        hasSuffix2: Boolean(m[3] || m[6]),
       };
     }
+
     return null;
+  }
+
+  function detectFactory(rows) {
+    let shift1Count = 0;
+    let shift2Count = 0;
+    let caPrefixCount = 0;
+    let machine1Count = 0;
+    let machine2Count = 0;
+
+    for (const r of rows) {
+      if (r.hasSuffix2) shift2Count += 1;
+      else shift1Count += 1;
+
+      if (r.hasCaPrefix) caPrefixCount += 1;
+      if (r.machine === '1' || r.machine === 'PM1') machine1Count += 1;
+      else if (r.machine === '2' || r.machine === 'PM2') machine2Count += 1;
+    }
+
+    if (shift1Count > shift2Count) return 'PM1';
+    if (shift2Count > shift1Count) return 'PM2';
+    if (caPrefixCount > 0 || machine1Count > machine2Count) return 'PM1';
+    return 'PM2';
+  }
+
+  function getActiveFactory() {
+    return state.factoryOverride === 'AUTO' ? state.detectedFactory : state.factoryOverride;
+  }
+
+  function formatShiftName(baseShift, factoryId) {
+    return factoryId === 'PM1' ? baseShift : `${baseShift}2`;
   }
 
   // Parse workbook with SheetJS
@@ -269,7 +356,6 @@
     const idxHour = colMap['gio san xuat'];
 
     const parsed = [];
-    const machineSet = new Set();
 
     for (let r = headerIdx + 1; r < aoa.length; r++) {
       const row = aoa[r];
@@ -284,13 +370,14 @@
       const parsedShift = parseSplitShift(caNote);
       if (!parsedShift) continue;
 
-      const caNum = Number(row[idxCa]) || 0;
+      const caRaw = idxCa !== undefined ? String(row[idxCa] ?? '').trim() : '';
+      const { caNum, hasCaPrefix } = parseCaField(caRaw);
+
       const paperRaw = String(row[idxPaper] ?? '').trim().toUpperCase();
       const paperType = paperRaw === 'MEDIUM' ? 'medium' : paperRaw === 'TESTLINER' ? 'testliner' : '';
       if (!paperType) continue;
 
-      const machine = idxMachine !== undefined ? String(row[idxMachine] ?? '').trim() : '2';
-      if (machine && machine !== '0') machineSet.add(machine);
+      const machine = idxMachine !== undefined ? String(row[idxMachine] ?? '').trim().toUpperCase() : '';
 
       // NSXT!U = IF(S > 6, R, R - 1)
       const uDay = hour === null ? dt.day : hour > 6 ? dt.day : dt.day - 1;
@@ -303,9 +390,11 @@
         rowNum: r + 1,
         code: idxCode !== undefined ? String(row[idxCode] ?? '').trim() : '',
         grade: idxGrade !== undefined ? String(row[idxGrade] ?? '').trim() : '',
-        gsm: idxGsm !== undefined ? Number(row[idxGsm]) || 0 : 0,
-        machine: machine || '2',
+        gsm: idxGsm !== undefined ? parseGsm(row[idxGsm]) : 0,
+        machine,
+        caRaw,
         caNum,
+        hasCaPrefix,
         caNote,
         weight,
         paperType,
@@ -318,14 +407,17 @@
         tDay,
         isSplit: parsedShift.isSplit,
         pct1: parsedShift.pct1 || 0,
-        shift1: parsedShift.shift1 || parsedShift.shift,
-        shift2: parsedShift.shift2 || '',
+        baseShift1: parsedShift.baseShift1,
+        baseShift2: parsedShift.baseShift2,
+        hasSuffix2: parsedShift.hasSuffix2,
       });
     }
 
     if (parsed.length === 0) {
       throw new Error('Không đọc được dòng dữ liệu hợp lệ nào từ file.');
     }
+
+    const detectedFactory = detectFactory(parsed);
 
     // Detect main Year & Month by majority
     const ymCounts = new Map();
@@ -354,7 +446,7 @@
 
     return {
       rows: parsed,
-      machines: Array.from(machineSet).sort(),
+      detectedFactory,
       year,
       month,
       daysInMonth,
@@ -362,20 +454,34 @@
     };
   }
 
-  // Exact calculation engine replicating NSXT -> SL thang -> SL PM2
-  function computeSummary() {
-    const { rows, daysInMonth, cutoffDay, monthlyTarget, machineFilter } = state;
+  function createEmptyShiftBucket() {
+    return { xeo: 0, mau: 0, thin: 0, thick: 0, total: 0 };
+  }
 
-    const filteredRows =
-      machineFilter === 'ALL' ? rows : rows.filter((r) => r.machine === machineFilter);
+  function addWeightToBucket(bucket, item, w) {
+    if (item.paperType === 'medium') bucket.xeo += w;
+    else bucket.mau += w;
+
+    if (item.gsm > 0) {
+      if (item.gsm <= THIN_GSM_MAX) bucket.thin += w;
+      else bucket.thick += w;
+    }
+  }
+
+  // Exact calculation engine replicating NSXT -> SL thang -> SL PM2 (for both PM1 & PM2)
+  function computeSummary() {
+    const factory = getActiveFactory();
+    const shifts = FACTORY_CONFIG[factory].shifts;
+    state.factory = factory;
+    state.shifts = shifts;
+
+    const { rows, daysInMonth, cutoffDay, monthlyTarget } = state;
 
     const days = [];
     for (let d = 1; d <= daysInMonth; d++) {
-      days.push({
+      const dayObj = {
         day: d,
-        A2: { xeo: 0, mau: 0, total: 0 },
-        B2: { xeo: 0, mau: 0, total: 0 },
-        C2: { xeo: 0, mau: 0, total: 0 },
+        shifts: {},
         totalSL: 0,
         totalXeo: 0,
         totalMau: 0,
@@ -385,33 +491,29 @@
         cumRate: null,
         dayDelta: null,
         arrow: '',
-      });
+      };
+      for (const sh of shifts) dayObj.shifts[sh] = createEmptyShiftBucket();
+      days.push(dayObj);
     }
 
     const gradeMap = new Map();
 
-    for (const item of filteredRows) {
+    for (const item of rows) {
+      const s1 = formatShiftName(item.baseShift1, factory);
+      const s2 = item.baseShift2 ? formatShiftName(item.baseShift2, factory) : '';
+
       if (!item.isSplit) {
-        // SL thang!F/G: IF(D=E, IF(D<=$Z$1, A, ""), "")
         if (item.tDay === item.uDay && item.tDay >= 1 && item.tDay <= cutoffDay && item.tDay <= daysInMonth) {
-          const bucket = days[item.tDay - 1][item.shift1];
-          if (item.paperType === 'medium') bucket.xeo += item.weight;
-          else bucket.mau += item.weight;
+          addWeightToBucket(days[item.tDay - 1].shifts[s1], item, item.weight);
         }
       } else {
         const w1 = (item.weight * item.pct1) / 100;
         const w2 = item.weight - w1;
-        // SL thang!J/K summed with 'SL thang'!D = day (only when <= cutoffDay per SL PM2!C5<=BL2)
         if (item.tDay >= 1 && item.tDay <= cutoffDay && item.tDay <= daysInMonth) {
-          const b1 = days[item.tDay - 1][item.shift1];
-          if (item.paperType === 'medium') b1.xeo += w1;
-          else b1.mau += w1;
+          addWeightToBucket(days[item.tDay - 1].shifts[s1], item, w1);
         }
-        // SL thang!M/N summed with 'SL thang'!E = day
         if (item.uDay >= 1 && item.uDay <= cutoffDay && item.uDay <= daysInMonth) {
-          const b2 = days[item.uDay - 1][item.shift2];
-          if (item.paperType === 'medium') b2.xeo += w2;
-          else b2.mau += w2;
+          addWeightToBucket(days[item.uDay - 1].shifts[s2], item, w2);
         }
       }
 
@@ -438,28 +540,34 @@
 
     const dailyTarget = monthlyTarget / daysInMonth;
     const totals = {
-      A2: { xeo: 0, mau: 0, total: 0 },
-      B2: { xeo: 0, mau: 0, total: 0 },
-      C2: { xeo: 0, mau: 0, total: 0 },
+      shifts: {},
       totalSL: 0,
       totalXeo: 0,
       totalMau: 0,
+      totalThin: 0,
+      totalThick: 0,
     };
+    for (const sh of shifts) totals.shifts[sh] = createEmptyShiftBucket();
 
     let runningCum = 0;
     for (let i = 0; i < days.length; i++) {
       const row = days[i];
       if (row.day <= cutoffDay) {
-        for (const sh of SHIFTS) {
-          row[sh].total = row[sh].xeo + row[sh].mau;
-          totals[sh].xeo += row[sh].xeo;
-          totals[sh].mau += row[sh].mau;
-          totals[sh].total += row[sh].total;
-        }
-        row.totalSL = row.A2.total + row.B2.total + row.C2.total;
-        row.totalXeo = row.A2.xeo + row.B2.xeo + row.C2.xeo;
-        row.totalMau = row.A2.mau + row.B2.mau + row.C2.mau;
+        for (const sh of shifts) {
+          const b = row.shifts[sh];
+          b.total = b.xeo + b.mau;
+          totals.shifts[sh].xeo += b.xeo;
+          totals.shifts[sh].mau += b.mau;
+          totals.shifts[sh].thin += b.thin;
+          totals.shifts[sh].thick += b.thick;
+          totals.shifts[sh].total += b.total;
 
+          row.totalSL += b.total;
+          row.totalXeo += b.xeo;
+          row.totalMau += b.mau;
+          totals.totalThin += b.thin;
+          totals.totalThick += b.thick;
+        }
         totals.totalSL += row.totalSL;
         totals.totalXeo += row.totalXeo;
         totals.totalMau += row.totalMau;
@@ -480,17 +588,18 @@
     const plannedToCutoff = dailyTarget * cutoffDay;
     const cumDiff = totals.totalSL - plannedToCutoff;
     const cumRate = plannedToCutoff > 0 ? totals.totalSL / plannedToCutoff : 0;
-
     const grades = Array.from(gradeMap.values()).sort((a, b) => b.total - a.total);
 
     state.summary = {
+      factory,
+      shifts,
       days,
       totals,
       dailyTarget,
       plannedToCutoff,
       cumDiff,
       cumRate,
-      rollCount: filteredRows.length,
+      rollCount: rows.length,
       grades,
     };
   }
@@ -514,14 +623,16 @@
 
     computeSummary();
 
-    const machineTitle =
-      state.machineFilter === 'ALL'
-        ? state.machines.length === 1
-          ? `PM${state.machines[0]}`
-          : 'PM'
-        : `PM${state.machineFilter}`;
+    const { factory, shifts } = state.summary;
     const mm = String(state.month).padStart(2, '0');
-    el.reportTitle.textContent = `SẢN LƯỢNG ${machineTitle} ${mm}/${state.year}`;
+
+    el.brandBadge.textContent = factory;
+    el.brandBadge.classList.toggle('pm1', factory === 'PM1');
+    el.appMainTitle.textContent = `THỐNG KÊ SẢN LƯỢNG & TIẾN ĐỘ ${factory}`;
+    el.reportTitle.textContent = `SẢN LƯỢNG ${factory} ${mm}/${state.year}`;
+    el.hdrCa1.textContent = `SL Ca ${shifts[0]}`;
+    el.hdrCa2.textContent = `SL Ca ${shifts[1]}`;
+    el.hdrCa3.textContent = `SL Ca ${shifts[2]}`;
     el.hdrDiffLabel.textContent = `SL lũy kế chênh lệch so với kế hoạch đến ngày ${state.cutoffDay}`;
     el.hdrPctLabel.textContent = `Tỷ lệ hoàn thành kế hoạch đến ngày ${state.cutoffDay}`;
 
@@ -535,16 +646,19 @@
 
   function renderMeta() {
     const s = state.summary;
-    el.lblSourceMeta.innerHTML = `Nguồn: <strong>${escapeHtml(state.fileName)}</strong> • ${fmtInt(s.rollCount)} cuộn hợp lệ • Cập nhật ${escapeHtml(state.loadedAt)}`;
-    el.dropZoneText.innerHTML = `Đã nạp: <strong>${escapeHtml(state.fileName)}</strong> (kéo thả file mới để cập nhật)`;
+    const autoNote = state.factoryOverride === 'AUTO' ? 'tự nhận diện' : 'chọn thủ công';
+    el.lblSourceMeta.innerHTML = `Nguồn: <strong>${escapeHtml(state.fileName)}</strong> • Nhà máy <strong>${s.factory}</strong> (${autoNote}) • ${fmtInt(s.rollCount)} cuộn • Cập nhật ${escapeHtml(state.loadedAt)}`;
+    el.dropZoneText.innerHTML = `Đã nạp: <strong>${escapeHtml(state.fileName)}</strong> (${s.factory}) — kéo thả file mới để cập nhật`;
 
     el.sheetMetaBadges.innerHTML = `
+      <span class="meta-badge">${s.factory} (${s.shifts.join(' / ')})</span>
       <span class="meta-badge">Kế hoạch tháng: ${fmtInt(state.monthlyTarget)} kg</span>
       <span class="meta-badge">Tính đến ngày ${state.cutoffDay}/${String(state.month).padStart(2, '0')}</span>
       <span class="meta-badge">${fmtInt(s.rollCount)} cuộn</span>
     `;
   }
 
+  // 4 KPI cards (removed "Ca dẫn đầu" as requested)
   function renderKpiStrip() {
     const s = state.summary;
     const t = s.totals;
@@ -554,9 +668,9 @@
 
     el.kpiStrip.innerHTML = `
       <div class="kpi-mini-card">
-        <div class="kpi-mini-label">Tổng SL đến ngày ${state.cutoffDay}</div>
+        <div class="kpi-mini-label">Tổng SL ${s.factory} đến ngày ${state.cutoffDay}</div>
         <div class="kpi-mini-val">${fmtInt(t.totalSL)} kg</div>
-        <div class="kpi-mini-sub">TB/ngày: ${fmtInt(avgDay)} kg</div>
+        <div class="kpi-mini-sub">TB/ngày: ${fmtInt(avgDay)} kg (KH: ${fmtInt(s.dailyTarget)} kg)</div>
       </div>
       <div class="kpi-mini-card">
         <div class="kpi-mini-label">Đạt kế hoạch lũy kế</div>
@@ -573,22 +687,13 @@
         <div class="kpi-mini-val">${fmtInt(t.totalMau)} kg</div>
         <div class="kpi-mini-sub">${mauShare.toFixed(1).replace('.', ',')}% tổng SL</div>
       </div>
-      <div class="kpi-mini-card">
-        <div class="kpi-mini-label">Ca dẫn đầu</div>
-        <div class="kpi-mini-val">${getTopShiftText(t)}</div>
-        <div class="kpi-mini-sub">Kế hoạch/ngày: ${fmtInt(s.dailyTarget)} kg</div>
-      </div>
     `;
-  }
-
-  function getTopShiftText(t) {
-    const arr = SHIFTS.map((sh) => ({ sh, v: t[sh].total })).sort((a, b) => b.v - a.v);
-    return `Ca ${arr[0].sh} (${fmtInt(arr[0].v)})`;
   }
 
   function renderMainTable() {
     const s = state.summary;
     const t = s.totals;
+    const [sh1, sh2, sh3] = s.shifts;
 
     el.kpiDiffVal.textContent = fmtInt(s.cumDiff);
     el.kpiDiffVal.classList.toggle('positive', s.cumDiff >= 0);
@@ -601,29 +706,32 @@
     const rowsHtml = s.days
       .map((d) => {
         const isFuture = d.day > state.cutoffDay;
-        const a2Tot = fmtNonZeroInt(d.A2.total);
-        const b2Tot = fmtNonZeroInt(d.B2.total);
-        const c2Tot = fmtNonZeroInt(d.C2.total);
+        const c1 = d.shifts[sh1];
+        const c2 = d.shifts[sh2];
+        const c3 = d.shifts[sh3];
+        const tot1 = fmtNonZeroInt(c1.total);
+        const tot2 = fmtNonZeroInt(c2.total);
+        const tot3 = fmtNonZeroInt(c3.total);
         const arrowCls = d.arrow === '↑' ? 'arrow-up' : d.arrow === '↓' ? 'arrow-down' : '';
 
         return `
           <tr class="${isFuture ? 'row-future' : ''}">
             <td class="cell-day">${d.day}</td>
-            <td>${fmtNonZeroInt(d.A2.xeo)}</td>
-            <td>${fmtNonZeroInt(d.A2.mau)}</td>
-            <td class="cell-ca-total ${a2Tot ? 'cell-yellow' : ''}">${a2Tot}</td>
-            <td>${fmtNonZeroInt(d.B2.xeo)}</td>
-            <td>${fmtNonZeroInt(d.B2.mau)}</td>
-            <td class="cell-ca-total ${b2Tot ? 'cell-yellow' : ''}">${b2Tot}</td>
-            <td>${fmtNonZeroInt(d.C2.xeo)}</td>
-            <td>${fmtNonZeroInt(d.C2.mau)}</td>
-            <td class="cell-ca-total ${c2Tot ? 'cell-yellow' : ''}">${c2Tot}</td>
+            <td>${fmtNonZeroInt(c1.xeo)}</td>
+            <td>${fmtNonZeroInt(c1.mau)}</td>
+            <td class="cell-ca-total ${tot1 ? 'cell-yellow' : ''}">${tot1}</td>
+            <td>${fmtNonZeroInt(c2.xeo)}</td>
+            <td>${fmtNonZeroInt(c2.mau)}</td>
+            <td class="cell-ca-total ${tot2 ? 'cell-yellow' : ''}">${tot2}</td>
+            <td>${fmtNonZeroInt(c3.xeo)}</td>
+            <td>${fmtNonZeroInt(c3.mau)}</td>
+            <td class="cell-ca-total ${tot3 ? 'cell-yellow' : ''}">${tot3}</td>
             <td class="cell-total-sl">${fmtNonZeroInt(d.totalSL)}</td>
             <td>${fmtNonZeroInt(d.totalXeo)}</td>
             <td>${fmtNonZeroInt(d.totalMau)}</td>
             <td class="cell-day">${d.day}</td>
-            <td class="cell-td">${fmtPct0(d.tdSL)}</td>
-            <td class="cell-td">${fmtPct0(d.tdTG)}</td>
+            <td class="cell-td">${fmtPct1(d.tdSL)}</td>
+            <td class="cell-td">${fmtPct1(d.tdTG)}</td>
             <td class="cell-rate">${d.cumRate !== null ? fmtPct2(d.cumRate) : ''}</td>
             <td class="cell-delta">${d.dayDelta !== null ? fmtPct0(d.dayDelta) : ''}</td>
             <td class="cell-arrow ${arrowCls}">${d.arrow}</td>
@@ -632,22 +740,24 @@
       })
       .join('');
 
-    el.pm2Tbody.innerHTML =
-      rowsHtml +
-      `<tr class="row-gap"><td colspan="19"></td></tr>`;
+    el.pm2Tbody.innerHTML = rowsHtml + `<tr class="row-gap"><td colspan="19"></td></tr>`;
+
+    const t1 = t.shifts[sh1];
+    const t2 = t.shifts[sh2];
+    const t3 = t.shifts[sh3];
 
     el.pm2Tfoot.innerHTML = `
       <tr>
         <td class="foot-blank"></td>
-        <td>${fmtInt(t.A2.xeo)}</td>
-        <td class="foot-green">${fmtInt(t.A2.mau)}</td>
-        <td class="foot-red">${fmtInt(t.A2.total)}</td>
-        <td>${fmtInt(t.B2.xeo)}</td>
-        <td>${fmtInt(t.B2.mau)}</td>
-        <td class="foot-red">${fmtInt(t.B2.total)}</td>
-        <td>${fmtInt(t.C2.xeo)}</td>
-        <td>${fmtInt(t.C2.mau)}</td>
-        <td class="foot-red">${fmtInt(t.C2.total)}</td>
+        <td>${fmtInt(t1.xeo)}</td>
+        <td class="foot-green">${fmtInt(t1.mau)}</td>
+        <td class="foot-red">${fmtInt(t1.total)}</td>
+        <td>${fmtInt(t2.xeo)}</td>
+        <td>${fmtInt(t2.mau)}</td>
+        <td class="foot-red">${fmtInt(t2.total)}</td>
+        <td>${fmtInt(t3.xeo)}</td>
+        <td>${fmtInt(t3.mau)}</td>
+        <td class="foot-red">${fmtInt(t3.total)}</td>
         <td class="foot-grand">${fmtInt(t.totalSL)}</td>
         <td>${fmtInt(t.totalXeo)}</td>
         <td>${fmtInt(t.totalMau)}</td>
@@ -659,11 +769,7 @@
   function renderAnalytics() {
     const s = state.summary;
     const activeDays = s.days.filter((d) => d.day <= state.cutoffDay);
-    const maxVal = Math.max(
-      s.dailyTarget * 1.15,
-      ...activeDays.map((d) => d.totalSL),
-      1000
-    );
+    const maxVal = Math.max(s.dailyTarget * 1.15, ...activeDays.map((d) => d.totalSL), 1000);
 
     el.chartDailyHint.textContent = `Đường nét đứt: Kế hoạch ${fmtInt(s.dailyTarget)} kg/ngày`;
 
@@ -722,8 +828,13 @@
       </svg>
     `;
 
-    // Shift Comparison Table
+    // Shift Comparison Table (includes SL giấy mỏng <= 125 & SL giấy dày > 125)
     const t = s.totals;
+    el.shiftSummaryTitle.textContent = `Cơ cấu sản lượng theo Ca (${s.shifts.join(' / ')})`;
+
+    const thinRateTotal = t.totalSL > 0 ? t.totalThin / t.totalSL : 0;
+    const thickRateTotal = t.totalSL > 0 ? t.totalThick / t.totalSL : 0;
+
     el.shiftSummaryWrap.innerHTML = `
       <table class="data-table">
         <thead>
@@ -731,24 +842,42 @@
             <th>Ca SX</th>
             <th class="num">Xeo (kg)</th>
             <th class="num">Màu (kg)</th>
+            <th class="num">SL giấy mỏng (≤125)</th>
+            <th class="num">SL giấy dày (&gt;125)</th>
             <th class="num">Tổng (kg)</th>
             <th class="num">Tỷ trọng</th>
           </tr>
         </thead>
         <tbody>
-          ${SHIFTS.map((sh) => {
-            const pct = t.totalSL > 0 ? (t[sh].total / t.totalSL) * 100 : 0;
-            return `
-              <tr>
-                <td><strong>Ca ${sh}</strong></td>
-                <td class="num">${fmtInt(t[sh].xeo)}</td>
-                <td class="num">${fmtInt(t[sh].mau)}</td>
-                <td class="num"><strong>${fmtInt(t[sh].total)}</strong></td>
-                <td class="num">${pct.toFixed(2).replace('.', ',')}%</td>
-              </tr>
-            `;
-          }).join('')}
+          ${s.shifts
+            .map((sh) => {
+              const b = t.shifts[sh];
+              const pct = t.totalSL > 0 ? b.total / t.totalSL : 0;
+              return `
+                <tr>
+                  <td><strong>Ca ${sh}</strong></td>
+                  <td class="num">${fmtInt(b.xeo)}</td>
+                  <td class="num">${fmtInt(b.mau)}</td>
+                  <td class="num text-thin">${fmtInt(b.thin)}</td>
+                  <td class="num text-thick">${fmtInt(b.thick)}</td>
+                  <td class="num"><strong>${fmtInt(b.total)}</strong></td>
+                  <td class="num">${fmtPct2(pct)}</td>
+                </tr>
+              `;
+            })
+            .join('')}
         </tbody>
+        <tfoot>
+          <tr>
+            <td>Tổng cộng</td>
+            <td class="num">${fmtInt(t.totalXeo)}</td>
+            <td class="num">${fmtInt(t.totalMau)}</td>
+            <td class="num text-thin">${fmtInt(t.totalThin)} (${fmtPct1(thinRateTotal)})</td>
+            <td class="num text-thick">${fmtInt(t.totalThick)} (${fmtPct1(thickRateTotal)})</td>
+            <td class="num">${fmtInt(t.totalSL)}</td>
+            <td class="num">100,00%</td>
+          </tr>
+        </tfoot>
       </table>
     `;
 
@@ -759,6 +888,7 @@
           <tr>
             <th>Loại giấy</th>
             <th class="num">Định lượng</th>
+            <th class="num">Phân loại</th>
             <th class="num">Số cuộn</th>
             <th class="num">Xeo (kg)</th>
             <th class="num">Màu (kg)</th>
@@ -767,18 +897,25 @@
         </thead>
         <tbody>
           ${s.grades
-            .map(
-              (g) => `
-              <tr>
-                <td><strong>${escapeHtml(g.grade)}</strong></td>
-                <td class="num">${g.gsm || '-'}</td>
-                <td class="num">${fmtInt(g.rolls)}</td>
-                <td class="num">${fmtInt(g.xeo)}</td>
-                <td class="num">${fmtInt(g.mau)}</td>
-                <td class="num"><strong>${fmtInt(g.total)}</strong></td>
-              </tr>
-            `
-            )
+            .map((g) => {
+              const kind =
+                g.gsm > 0
+                  ? g.gsm <= THIN_GSM_MAX
+                    ? '<span class="text-thin">Mỏng</span>'
+                    : '<span class="text-thick">Dày</span>'
+                  : '-';
+              return `
+                <tr>
+                  <td><strong>${escapeHtml(g.grade)}</strong></td>
+                  <td class="num">${g.gsm || '-'}</td>
+                  <td class="num">${kind}</td>
+                  <td class="num">${fmtInt(g.rolls)}</td>
+                  <td class="num">${fmtInt(g.xeo)}</td>
+                  <td class="num">${fmtInt(g.mau)}</td>
+                  <td class="num"><strong>${fmtInt(g.total)}</strong></td>
+                </tr>
+              `;
+            })
             .join('')}
         </tbody>
       </table>
@@ -788,14 +925,10 @@
   function renderAuditTable() {
     const mode = el.selAuditMode.value;
     const dayFilter = el.selAuditDay.value;
-
-    const baseRows =
-      state.machineFilter === 'ALL'
-        ? state.rows
-        : state.rows.filter((r) => r.machine === state.machineFilter);
+    const factory = state.factory;
 
     const filtered = [];
-    for (const r of baseRows) {
+    for (const r of state.rows) {
       const isEarly = r.uDay !== r.dayIn;
       if (mode === 'special' && !r.isSplit && !isEarly) continue;
       if (mode === 'split' && !r.isSplit) continue;
@@ -835,8 +968,10 @@
           ${filtered
             .map((r) => {
               const isEarly = r.uDay !== r.dayIn;
+              const s1 = formatShiftName(r.baseShift1, factory);
+              const s2 = r.baseShift2 ? formatShiftName(r.baseShift2, factory) : '';
               const tag = r.isSplit
-                ? `<span class="tag tag-split">Chia % (${r.pct1}% ${r.shift1} → Ng.${r.tDay} | ${100 - r.pct1}% ${r.shift2} → Ng.${r.uDay})</span>`
+                ? `<span class="tag tag-split">Chia % (${r.pct1}% ${s1} → Ng.${r.tDay} | ${100 - r.pct1}% ${s2} → Ng.${r.uDay})</span>`
                 : isEarly
                 ? `<span class="tag tag-early">00–06h SA lùi ngày (${r.dayIn} → ${r.uDay})</span>`
                 : `<span class="tag tag-normal">Thường</span>`;
@@ -849,7 +984,7 @@
                   <td class="num"><strong>${fmtInt(r.weight)}</strong></td>
                   <td>${String(r.dayIn).padStart(2, '0')}/${String(r.month).padStart(2, '0')}</td>
                   <td>${escapeHtml(r.hourStr)}</td>
-                  <td>${r.caNum}</td>
+                  <td>${escapeHtml(r.caRaw || String(r.caNum))}</td>
                   <td><strong>${escapeHtml(r.caNote)}</strong></td>
                   <td class="num">${r.tDay}</td>
                   <td class="num">${r.uDay}</td>
@@ -894,15 +1029,10 @@
     el.selCutoffDay.value = String(state.cutoffDay);
     el.selCutoffDay.disabled = false;
 
-    el.selMachineFilter.innerHTML = '<option value="ALL">Tất cả (' + (state.machines.join(', ') || '2') + ')</option>';
-    for (const m of state.machines) {
-      const opt = document.createElement('option');
-      opt.value = m;
-      opt.textContent = `PM${m}`;
-      el.selMachineFilter.appendChild(opt);
-    }
-    el.selMachineFilter.value = state.machineFilter;
-    el.selMachineFilter.disabled = state.machines.length <= 1;
+    const autoOpt = el.selFactoryOverride.querySelector('option[value="AUTO"]');
+    if (autoOpt) autoOpt.textContent = `Tự nhận diện (${state.detectedFactory})`;
+    el.selFactoryOverride.value = state.factoryOverride;
+    el.selFactoryOverride.disabled = false;
   }
 
   // Export & Copy
@@ -910,6 +1040,7 @@
     if (!state.summary) return;
     const s = state.summary;
     const t = s.totals;
+    const [sh1, sh2, sh3] = s.shifts;
     const mm = String(state.month).padStart(2, '0');
     const title = el.reportTitle.textContent;
 
@@ -917,9 +1048,9 @@
       [title],
       [
         'Ngày',
-        'SL Ca A2', '', '',
-        'SL Ca B2', '', '',
-        'SL Ca C2', '', '',
+        `SL Ca ${sh1}`, '', '',
+        `SL Ca ${sh2}`, '', '',
+        `SL Ca ${sh3}`, '', '',
         'Tổng SL',
         'Tổng Xeo',
         'Tổng màu',
@@ -938,7 +1069,7 @@
         'Xeo', 'Màu', 'Tổng',
         '', '', '', '', '', '',
         Math.round(s.cumDiff),
-        Number((s.cumRate).toFixed(4)),
+        Number(s.cumRate.toFixed(4)),
         Math.round(s.dailyTarget),
         '',
       ],
@@ -946,35 +1077,41 @@
 
     for (const d of s.days) {
       const active = d.day <= state.cutoffDay;
+      const c1 = d.shifts[sh1];
+      const c2 = d.shifts[sh2];
+      const c3 = d.shifts[sh3];
       aoa.push([
         d.day,
-        d.A2.xeo > 0 ? Math.round(d.A2.xeo) : '',
-        d.A2.mau > 0 ? Math.round(d.A2.mau) : '',
-        d.A2.total > 0 ? Math.round(d.A2.total) : '',
-        d.B2.xeo > 0 ? Math.round(d.B2.xeo) : '',
-        d.B2.mau > 0 ? Math.round(d.B2.mau) : '',
-        d.B2.total > 0 ? Math.round(d.B2.total) : '',
-        d.C2.xeo > 0 ? Math.round(d.C2.xeo) : '',
-        d.C2.mau > 0 ? Math.round(d.C2.mau) : '',
-        d.C2.total > 0 ? Math.round(d.C2.total) : '',
+        c1.xeo > 0 ? Math.round(c1.xeo) : '',
+        c1.mau > 0 ? Math.round(c1.mau) : '',
+        c1.total > 0 ? Math.round(c1.total) : '',
+        c2.xeo > 0 ? Math.round(c2.xeo) : '',
+        c2.mau > 0 ? Math.round(c2.mau) : '',
+        c2.total > 0 ? Math.round(c2.total) : '',
+        c3.xeo > 0 ? Math.round(c3.xeo) : '',
+        c3.mau > 0 ? Math.round(c3.mau) : '',
+        c3.total > 0 ? Math.round(c3.total) : '',
         d.totalSL > 0 ? Math.round(d.totalSL) : '',
         d.totalXeo > 0 ? Math.round(d.totalXeo) : '',
         d.totalMau > 0 ? Math.round(d.totalMau) : '',
         d.day,
-        Number(d.tdSL.toFixed(4)),
-        Number(d.tdTG.toFixed(4)),
+        Number(d.tdSL.toFixed(3)),
+        Number(d.tdTG.toFixed(3)),
         active && d.cumRate !== null ? Number(d.cumRate.toFixed(4)) : '',
         active && d.dayDelta !== null ? Number(d.dayDelta.toFixed(4)) : '',
         active ? d.arrow : '',
       ]);
     }
 
+    const t1 = t.shifts[sh1];
+    const t2 = t.shifts[sh2];
+    const t3 = t.shifts[sh3];
     aoa.push([]);
     aoa.push([
       '',
-      Math.round(t.A2.xeo), Math.round(t.A2.mau), Math.round(t.A2.total),
-      Math.round(t.B2.xeo), Math.round(t.B2.mau), Math.round(t.B2.total),
-      Math.round(t.C2.xeo), Math.round(t.C2.mau), Math.round(t.C2.total),
+      Math.round(t1.xeo), Math.round(t1.mau), Math.round(t1.total),
+      Math.round(t2.xeo), Math.round(t2.mau), Math.round(t2.total),
+      Math.round(t3.xeo), Math.round(t3.mau), Math.round(t3.total),
       Math.round(t.totalSL), Math.round(t.totalXeo), Math.round(t.totalMau),
     ]);
 
@@ -987,46 +1124,71 @@
       { s: { r: 1, c: 18 }, e: { r: 1, c: 19 } },
       { s: { r: 2, c: 18 }, e: { r: 2, c: 19 } },
     ];
+
+    // Apply percentage number formats (1 decimal for TĐ SL & TĐ TG)
+    const setFmt = (r, c, z) => {
+      const addr = XLSX.utils.encode_cell({ r, c });
+      if (ws[addr] && typeof ws[addr].v === 'number') ws[addr].z = z;
+    };
+    setFmt(2, 16, '#,##0');
+    setFmt(2, 17, '0.00%');
+    setFmt(2, 18, '#,##0');
+    for (let i = 0; i < s.days.length; i++) {
+      const r = 3 + i;
+      setFmt(r, 14, '0.0%');
+      setFmt(r, 15, '0.0%');
+      setFmt(r, 16, '0.00%');
+      setFmt(r, 17, '0%');
+    }
+
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'SL PM2');
-    XLSX.writeFile(wb, `SL_PM2_${mm}_${state.year}.xlsx`);
-    showToast(`Đã xuất file SL_PM2_${mm}_${state.year}.xlsx`);
+    XLSX.utils.book_append_sheet(wb, ws, `SL ${s.factory}`);
+    XLSX.writeFile(wb, `SL_${s.factory}_${mm}_${state.year}.xlsx`);
+    showToast(`Đã xuất file SL_${s.factory}_${mm}_${state.year}.xlsx`);
   }
 
   async function copyTableToClipboard() {
     if (!state.summary) return;
     const s = state.summary;
     const t = s.totals;
+    const [sh1, sh2, sh3] = s.shifts;
     const lines = [];
     lines.push([el.reportTitle.textContent].join('\t'));
     lines.push([
-      'Ngày', 'A2 Xeo', 'A2 Màu', 'A2 Tổng',
-      'B2 Xeo', 'B2 Màu', 'B2 Tổng',
-      'C2 Xeo', 'C2 Màu', 'C2 Tổng',
+      'Ngày',
+      `${sh1} Xeo`, `${sh1} Màu`, `${sh1} Tổng`,
+      `${sh2} Xeo`, `${sh2} Màu`, `${sh2} Tổng`,
+      `${sh3} Xeo`, `${sh3} Màu`, `${sh3} Tổng`,
       'Tổng SL', 'Tổng Xeo', 'Tổng màu',
       'Ngày', 'TĐ SL', 'TĐ TG',
       `Tỷ lệ HT đến ngày ${state.cutoffDay}`, 'Chênh lệch ngày', ''
     ].join('\t'));
 
     for (const d of s.days) {
+      const c1 = d.shifts[sh1];
+      const c2 = d.shifts[sh2];
+      const c3 = d.shifts[sh3];
       lines.push([
         d.day,
-        fmtNonZeroInt(d.A2.xeo), fmtNonZeroInt(d.A2.mau), fmtNonZeroInt(d.A2.total),
-        fmtNonZeroInt(d.B2.xeo), fmtNonZeroInt(d.B2.mau), fmtNonZeroInt(d.B2.total),
-        fmtNonZeroInt(d.C2.xeo), fmtNonZeroInt(d.C2.mau), fmtNonZeroInt(d.C2.total),
+        fmtNonZeroInt(c1.xeo), fmtNonZeroInt(c1.mau), fmtNonZeroInt(c1.total),
+        fmtNonZeroInt(c2.xeo), fmtNonZeroInt(c2.mau), fmtNonZeroInt(c2.total),
+        fmtNonZeroInt(c3.xeo), fmtNonZeroInt(c3.mau), fmtNonZeroInt(c3.total),
         fmtNonZeroInt(d.totalSL), fmtNonZeroInt(d.totalXeo), fmtNonZeroInt(d.totalMau),
-        d.day, fmtPct0(d.tdSL), fmtPct0(d.tdTG),
+        d.day, fmtPct1(d.tdSL), fmtPct1(d.tdTG),
         d.cumRate !== null ? fmtPct2(d.cumRate) : '',
         d.dayDelta !== null ? fmtPct0(d.dayDelta) : '',
         d.arrow,
       ].join('\t'));
     }
 
+    const t1 = t.shifts[sh1];
+    const t2 = t.shifts[sh2];
+    const t3 = t.shifts[sh3];
     lines.push([
       'TỔNG',
-      fmtInt(t.A2.xeo), fmtInt(t.A2.mau), fmtInt(t.A2.total),
-      fmtInt(t.B2.xeo), fmtInt(t.B2.mau), fmtInt(t.B2.total),
-      fmtInt(t.C2.xeo), fmtInt(t.C2.mau), fmtInt(t.C2.total),
+      fmtInt(t1.xeo), fmtInt(t1.mau), fmtInt(t1.total),
+      fmtInt(t2.xeo), fmtInt(t2.mau), fmtInt(t2.total),
+      fmtInt(t3.xeo), fmtInt(t3.mau), fmtInt(t3.total),
       fmtInt(t.totalSL), fmtInt(t.totalXeo), fmtInt(t.totalMau),
     ].join('\t'));
 
@@ -1059,7 +1221,7 @@
       const tx = db.transaction(IDB_STORE, 'readwrite');
       tx.objectStore(IDB_STORE).put(payload, IDB_KEY);
     } catch {
-      // Ignore storage errors (e.g. private browsing)
+      // Ignore storage errors
     }
   }
 
@@ -1077,6 +1239,48 @@
     }
   }
 
+  // Core buffer loader (used by handleFile and tests)
+  function loadBuffer(buf, fileName) {
+    if (typeof XLSX === 'undefined') {
+      throw new Error('Thiếu thư viện đọc Excel (libs/xlsx.full.min.js).');
+    }
+    const result = parseWorkbookToRows(buf);
+    const nowStr = new Date().toLocaleString('vi-VN');
+
+    state.fileName = fileName;
+    state.loadedAt = nowStr;
+    state.rows = result.rows;
+    state.detectedFactory = result.detectedFactory;
+    state.factoryOverride = 'AUTO';
+    state.factory = result.detectedFactory;
+    state.shifts = FACTORY_CONFIG[result.detectedFactory].shifts;
+    state.year = result.year;
+    state.month = result.month;
+    state.daysInMonth = result.daysInMonth;
+    state.cutoffDay = result.maxDataDay;
+
+    state.monthlyTarget = loadFactoryTarget(state.factory);
+    el.inpMonthlyTarget.value = fmtInt(state.monthlyTarget);
+
+    populateDropdowns();
+    renderAll();
+
+    saveDatasetToIdb({
+      fileName: state.fileName,
+      loadedAt: state.loadedAt,
+      rows: state.rows,
+      detectedFactory: state.detectedFactory,
+      factoryOverride: state.factoryOverride,
+      year: state.year,
+      month: state.month,
+      daysInMonth: state.daysInMonth,
+      cutoffDay: state.cutoffDay,
+    });
+
+    showToast(`Nhận diện ${state.factory}: Đã tổng hợp ${fmtInt(result.rows.length)} cuộn từ "${fileName}"`);
+    return result;
+  }
+
   // File loading handler
   async function handleFile(file) {
     if (!file) return;
@@ -1086,39 +1290,13 @@
     }
 
     el.dropZoneText.textContent = `Đang đọc file ${file.name}...`;
+    await new Promise((r) => setTimeout(r, 20));
     try {
       const buf = await file.arrayBuffer();
-      const result = parseWorkbookToRows(buf);
-      const nowStr = new Date().toLocaleString('vi-VN');
-
-      state.fileName = file.name;
-      state.loadedAt = nowStr;
-      state.rows = result.rows;
-      state.machines = result.machines;
-      state.machineFilter = 'ALL';
-      state.year = result.year;
-      state.month = result.month;
-      state.daysInMonth = result.daysInMonth;
-      state.cutoffDay = result.maxDataDay;
-
-      populateDropdowns();
-      renderAll();
-
-      saveDatasetToIdb({
-        fileName: state.fileName,
-        loadedAt: state.loadedAt,
-        rows: state.rows,
-        machines: state.machines,
-        year: state.year,
-        month: state.month,
-        daysInMonth: state.daysInMonth,
-        cutoffDay: state.cutoffDay,
-      });
-
-      showToast(`Đã tổng hợp ${fmtInt(result.rows.length)} cuộn từ "${file.name}"`);
+      loadBuffer(buf, file.name);
     } catch (err) {
       console.error(err);
-      el.dropZoneText.innerHTML = `Kéo &amp; thả file <strong>save file xuat PM vao day.xls</strong> vào đây hoặc bấm <strong>Chọn file</strong>`;
+      el.dropZoneText.innerHTML = `Kéo &amp; thả file xuất PM (<strong>PM1</strong> hoặc <strong>PM2</strong>) vào đây hoặc bấm <strong>Chọn file</strong>`;
       showToast(err.message || 'Không thể đọc file Excel.');
     }
   }
@@ -1136,13 +1314,12 @@
       }
     });
 
-    el.fileInput.addEventListener('change', (e) => {
+    el.fileInput.addEventListener('change', async (e) => {
       const file = e.target.files && e.target.files[0];
-      if (file) handleFile(file);
+      if (file) await handleFile(file);
       e.target.value = '';
     });
 
-    // Global drag-and-drop across the desktop window
     ['dragenter', 'dragover'].forEach((evt) => {
       window.addEventListener(evt, (e) => {
         e.preventDefault();
@@ -1162,12 +1339,11 @@
       });
     });
 
-    // Target input
     el.inpMonthlyTarget.addEventListener('input', () => {
       const val = parseNumericInput(el.inpMonthlyTarget.value);
       if (val > 0) {
         state.monthlyTarget = val;
-        localStorage.setItem(STORAGE_TARGET_KEY, String(val));
+        saveFactoryTarget(getActiveFactory(), val);
         if (state.rows.length) renderAll();
       }
     });
@@ -1180,9 +1356,12 @@
       renderAll();
     });
 
-    el.selMachineFilter.addEventListener('change', () => {
-      state.machineFilter = el.selMachineFilter.value;
-      renderAll();
+    el.selFactoryOverride.addEventListener('change', () => {
+      state.factoryOverride = el.selFactoryOverride.value;
+      const activeFactory = getActiveFactory();
+      state.monthlyTarget = loadFactoryTarget(activeFactory);
+      el.inpMonthlyTarget.value = fmtInt(state.monthlyTarget);
+      if (state.rows.length) renderAll();
     });
 
     document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -1198,34 +1377,37 @@
   }
 
   async function init() {
-    const savedTarget = Number(localStorage.getItem(STORAGE_TARGET_KEY));
-    if (Number.isFinite(savedTarget) && savedTarget > 0) {
-      state.monthlyTarget = savedTarget;
-    }
+    state.monthlyTarget = loadFactoryTarget('PM2');
     el.inpMonthlyTarget.value = fmtInt(state.monthlyTarget);
 
     bindEvents();
 
     const cached = await loadDatasetFromIdb();
-    if (cached && Array.isArray(cached.rows) && cached.rows.length) {
+    if (cached && Array.isArray(cached.rows) && cached.rows.length && cached.rows[0].baseShift1) {
       state.fileName = cached.fileName;
       state.loadedAt = cached.loadedAt;
       state.rows = cached.rows;
-      state.machines = cached.machines || ['2'];
+      state.detectedFactory = cached.detectedFactory || 'PM2';
+      state.factoryOverride = cached.factoryOverride || 'AUTO';
+      state.factory = getActiveFactory();
+      state.shifts = FACTORY_CONFIG[state.factory].shifts;
       state.year = cached.year;
       state.month = cached.month;
       state.daysInMonth = cached.daysInMonth;
       state.cutoffDay = cached.cutoffDay;
+      state.monthlyTarget = loadFactoryTarget(state.factory);
+      el.inpMonthlyTarget.value = fmtInt(state.monthlyTarget);
       populateDropdowns();
       renderAll();
     }
   }
 
-  // Expose helper for automated testing if needed
   window.__PM2_APP__ = {
     state,
     parseWorkbookToRows,
     computeSummary,
+    handleFile,
+    loadBuffer,
   };
 
   init();
