@@ -14,4 +14,4 @@ Phần mềm chạy trên máy tính (trình duyệt Chrome / Edge, hoạt độ
 ## Cách sử dụng trên máy tính
 1. Mở trực tiếp file `index.html` (hoặc chạy `Mo-Phan-Mem-PM2.bat`) bằng Chrome/Edge.
 2. Kéo & thả hoặc bấm **Chọn file xuất PM (.xls)** để nạp file của PM1 hoặc PM2.
-3. Kiểm tra/chỉnh **Kế hoạch SL tháng** (lưu riêng cho từng nhà máy PM1 và PM2) hoặc **Tính đến ngày** nếu cần.
+3. Kiểm tra/chỉnh **Kế hoạch SL tháng** (lưu riêng cho từng nhà máy PM1 và PM2), chọn khoảng **Từ ngày** (mặc định là ngày 1 khi nạp file) và **Tính đến ngày** nếu cần tổng hợp theo giai đoạn.

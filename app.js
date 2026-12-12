@@ -25,6 +25,7 @@
     year: 2026,
     month: 11,
     daysInMonth: 30,
+    fromDay: 1,
     cutoffDay: 30,
     monthlyTarget: 21000000,
     summary: null,
@@ -45,6 +46,7 @@
     dropZoneText: document.getElementById('dropZoneText'),
     lblSourceMeta: document.getElementById('lblSourceMeta'),
     inpMonthlyTarget: document.getElementById('inpMonthlyTarget'),
+    selFromDay: document.getElementById('selFromDay'),
     selCutoffDay: document.getElementById('selCutoffDay'),
     selFactoryOverride: document.getElementById('selFactoryOverride'),
     emptyState: document.getElementById('emptyState'),
@@ -468,6 +470,12 @@
     }
   }
 
+  function getRangePhrase() {
+    return state.fromDay === 1
+      ? `đến ngày ${state.cutoffDay}`
+      : `từ ngày ${state.fromDay} đến ngày ${state.cutoffDay}`;
+  }
+
   // Exact calculation engine replicating NSXT -> SL thang -> SL PM2 (for both PM1 & PM2)
   function computeSummary() {
     const factory = getActiveFactory();
@@ -475,19 +483,28 @@
     state.factory = factory;
     state.shifts = shifts;
 
-    const { rows, daysInMonth, cutoffDay, monthlyTarget } = state;
+    const { rows, daysInMonth, fromDay, cutoffDay, monthlyTarget } = state;
+    const safeFrom = Math.max(1, Math.min(fromDay, daysInMonth));
+    const safeTo = Math.max(safeFrom, Math.min(cutoffDay, daysInMonth));
+    state.fromDay = safeFrom;
+    state.cutoffDay = safeTo;
+
+    const selectedDaysCount = safeTo - safeFrom + 1;
 
     const days = [];
     for (let d = 1; d <= daysInMonth; d++) {
+      const inRange = d >= safeFrom && d <= safeTo;
+      const elapsedInRange = d >= safeFrom ? d - safeFrom + 1 : 0;
       const dayObj = {
         day: d,
+        inRange,
         shifts: {},
         totalSL: 0,
         totalXeo: 0,
         totalMau: 0,
         cumSL: 0,
         tdSL: 0,
-        tdTG: d / daysInMonth,
+        tdTG: elapsedInRange / daysInMonth,
         cumRate: null,
         dayDelta: null,
         arrow: '',
@@ -497,44 +514,47 @@
     }
 
     const gradeMap = new Map();
+    const addGradeWeight = (item, w, countRoll) => {
+      const gKey = `${item.grade || '?'}|${item.gsm || 0}`;
+      if (!gradeMap.has(gKey)) {
+        gradeMap.set(gKey, {
+          grade: item.grade || 'Khác',
+          gsm: item.gsm || 0,
+          rolls: 0,
+          xeo: 0,
+          mau: 0,
+          total: 0,
+        });
+      }
+      const g = gradeMap.get(gKey);
+      if (countRoll) g.rolls += 1;
+      if (item.paperType === 'medium') g.xeo += w;
+      else g.mau += w;
+      g.total += w;
+    };
 
     for (const item of rows) {
       const s1 = formatShiftName(item.baseShift1, factory);
       const s2 = item.baseShift2 ? formatShiftName(item.baseShift2, factory) : '';
 
       if (!item.isSplit) {
-        if (item.tDay === item.uDay && item.tDay >= 1 && item.tDay <= cutoffDay && item.tDay <= daysInMonth) {
+        if (item.tDay === item.uDay && item.tDay >= safeFrom && item.tDay <= safeTo) {
           addWeightToBucket(days[item.tDay - 1].shifts[s1], item, item.weight);
+          addGradeWeight(item, item.weight, true);
         }
       } else {
         const w1 = (item.weight * item.pct1) / 100;
         const w2 = item.weight - w1;
-        if (item.tDay >= 1 && item.tDay <= cutoffDay && item.tDay <= daysInMonth) {
+        const in1 = item.tDay >= safeFrom && item.tDay <= safeTo;
+        const in2 = item.uDay >= safeFrom && item.uDay <= safeTo;
+        if (in1) {
           addWeightToBucket(days[item.tDay - 1].shifts[s1], item, w1);
+          addGradeWeight(item, w1, true);
         }
-        if (item.uDay >= 1 && item.uDay <= cutoffDay && item.uDay <= daysInMonth) {
+        if (in2) {
           addWeightToBucket(days[item.uDay - 1].shifts[s2], item, w2);
+          addGradeWeight(item, w2, !in1);
         }
-      }
-
-      // Breakdown by grade + gsm (within cutoff)
-      if (item.tDay >= 1 && item.tDay <= cutoffDay) {
-        const gKey = `${item.grade || '?'}|${item.gsm || 0}`;
-        if (!gradeMap.has(gKey)) {
-          gradeMap.set(gKey, {
-            grade: item.grade || 'Khác',
-            gsm: item.gsm || 0,
-            rolls: 0,
-            xeo: 0,
-            mau: 0,
-            total: 0,
-          });
-        }
-        const g = gradeMap.get(gKey);
-        g.rolls += 1;
-        if (item.paperType === 'medium') g.xeo += item.weight;
-        else g.mau += item.weight;
-        g.total += item.weight;
       }
     }
 
@@ -552,7 +572,7 @@
     let runningCum = 0;
     for (let i = 0; i < days.length; i++) {
       const row = days[i];
-      if (row.day <= cutoffDay) {
+      if (row.inRange) {
         for (const sh of shifts) {
           const b = row.shifts[sh];
           b.total = b.xeo + b.mau;
@@ -571,32 +591,40 @@
         totals.totalSL += row.totalSL;
         totals.totalXeo += row.totalXeo;
         totals.totalMau += row.totalMau;
-      }
 
-      runningCum += row.totalSL;
-      row.cumSL = runningCum;
-      row.tdSL = monthlyTarget > 0 ? runningCum / monthlyTarget : 0;
+        runningCum += row.totalSL;
+        row.cumSL = runningCum;
+        row.tdSL = monthlyTarget > 0 ? runningCum / monthlyTarget : 0;
 
-      if (row.day <= cutoffDay && dailyTarget > 0) {
-        row.cumRate = row.tdSL / row.tdTG;
-        row.dayDelta = (row.totalSL - dailyTarget) / dailyTarget;
-        if (row.dayDelta >= 0.005) row.arrow = '↑';
-        else if (row.dayDelta <= -0.005) row.arrow = '↓';
+        if (dailyTarget > 0) {
+          row.cumRate = row.tdTG > 0 ? row.tdSL / row.tdTG : null;
+          row.dayDelta = (row.totalSL - dailyTarget) / dailyTarget;
+          if (row.dayDelta >= 0.005) row.arrow = '↑';
+          else if (row.dayDelta <= -0.005) row.arrow = '↓';
+        }
+      } else if (row.day > safeTo) {
+        row.cumSL = runningCum;
+        row.tdSL = monthlyTarget > 0 ? runningCum / monthlyTarget : 0;
       }
     }
 
-    const plannedToCutoff = dailyTarget * cutoffDay;
-    const cumDiff = totals.totalSL - plannedToCutoff;
-    const cumRate = plannedToCutoff > 0 ? totals.totalSL / plannedToCutoff : 0;
+    const displayDays = safeFrom === 1 ? days : days.filter((d) => d.inRange);
+    const plannedInRange = dailyTarget * selectedDaysCount;
+    const cumDiff = totals.totalSL - plannedInRange;
+    const cumRate = plannedInRange > 0 ? totals.totalSL / plannedInRange : 0;
     const grades = Array.from(gradeMap.values()).sort((a, b) => b.total - a.total);
 
     state.summary = {
       factory,
       shifts,
+      fromDay: safeFrom,
+      cutoffDay: safeTo,
+      selectedDaysCount,
       days,
+      displayDays,
       totals,
       dailyTarget,
-      plannedToCutoff,
+      plannedToCutoff: plannedInRange,
       cumDiff,
       cumRate,
       rollCount: rows.length,
@@ -625,16 +653,20 @@
 
     const { factory, shifts } = state.summary;
     const mm = String(state.month).padStart(2, '0');
+    const rangePhrase = getRangePhrase();
 
     el.brandBadge.textContent = factory;
     el.brandBadge.classList.toggle('pm1', factory === 'PM1');
     el.appMainTitle.textContent = `THỐNG KÊ SẢN LƯỢNG & TIẾN ĐỘ ${factory}`;
-    el.reportTitle.textContent = `SẢN LƯỢNG ${factory} ${mm}/${state.year}`;
+    el.reportTitle.textContent =
+      state.fromDay === 1
+        ? `SẢN LƯỢNG ${factory} ${mm}/${state.year}`
+        : `SẢN LƯỢNG ${factory} ${mm}/${state.year} (TỪ NGÀY ${state.fromDay} - ${state.cutoffDay})`;
     el.hdrCa1.textContent = `SL Ca ${shifts[0]}`;
     el.hdrCa2.textContent = `SL Ca ${shifts[1]}`;
     el.hdrCa3.textContent = `SL Ca ${shifts[2]}`;
-    el.hdrDiffLabel.textContent = `SL lũy kế chênh lệch so với kế hoạch đến ngày ${state.cutoffDay}`;
-    el.hdrPctLabel.textContent = `Tỷ lệ hoàn thành kế hoạch đến ngày ${state.cutoffDay}`;
+    el.hdrDiffLabel.textContent = `SL lũy kế chênh lệch so với kế hoạch ${rangePhrase}`;
+    el.hdrPctLabel.textContent = `Tỷ lệ hoàn thành kế hoạch ${rangePhrase}`;
 
     renderMeta();
     renderKpiStrip();
@@ -646,14 +678,20 @@
 
   function renderMeta() {
     const s = state.summary;
+    const mm = String(state.month).padStart(2, '0');
     const autoNote = state.factoryOverride === 'AUTO' ? 'tự nhận diện' : 'chọn thủ công';
     el.lblSourceMeta.innerHTML = `Nguồn: <strong>${escapeHtml(state.fileName)}</strong> • Nhà máy <strong>${s.factory}</strong> (${autoNote}) • ${fmtInt(s.rollCount)} cuộn • Cập nhật ${escapeHtml(state.loadedAt)}`;
     el.dropZoneText.innerHTML = `Đã nạp: <strong>${escapeHtml(state.fileName)}</strong> (${s.factory}) — kéo thả file mới để cập nhật`;
 
+    const rangeBadge =
+      s.fromDay === 1
+        ? `Tính đến ngày ${s.cutoffDay}/${mm} (${s.selectedDaysCount} ngày)`
+        : `Từ ngày ${s.fromDay} đến ${s.cutoffDay}/${mm} (${s.selectedDaysCount} ngày)`;
+
     el.sheetMetaBadges.innerHTML = `
       <span class="meta-badge">${s.factory} (${s.shifts.join(' / ')})</span>
       <span class="meta-badge">Kế hoạch tháng: ${fmtInt(state.monthlyTarget)} kg</span>
-      <span class="meta-badge">Tính đến ngày ${state.cutoffDay}/${String(state.month).padStart(2, '0')}</span>
+      <span class="meta-badge">${rangeBadge}</span>
       <span class="meta-badge">${fmtInt(s.rollCount)} cuộn</span>
     `;
   }
@@ -664,16 +702,17 @@
     const t = s.totals;
     const xeoShare = t.totalSL > 0 ? (t.totalXeo / t.totalSL) * 100 : 0;
     const mauShare = t.totalSL > 0 ? (t.totalMau / t.totalSL) * 100 : 0;
-    const avgDay = state.cutoffDay > 0 ? t.totalSL / state.cutoffDay : 0;
+    const avgDay = s.selectedDaysCount > 0 ? t.totalSL / s.selectedDaysCount : 0;
+    const rangePhrase = getRangePhrase();
 
     el.kpiStrip.innerHTML = `
       <div class="kpi-mini-card">
-        <div class="kpi-mini-label">Tổng SL ${s.factory} đến ngày ${state.cutoffDay}</div>
+        <div class="kpi-mini-label">Tổng SL ${s.factory} ${rangePhrase}</div>
         <div class="kpi-mini-val">${fmtInt(t.totalSL)} kg</div>
-        <div class="kpi-mini-sub">TB/ngày: ${fmtInt(avgDay)} kg (KH: ${fmtInt(s.dailyTarget)} kg)</div>
+        <div class="kpi-mini-sub">${s.selectedDaysCount} ngày • TB/ngày: ${fmtInt(avgDay)} kg</div>
       </div>
       <div class="kpi-mini-card">
-        <div class="kpi-mini-label">Đạt kế hoạch lũy kế</div>
+        <div class="kpi-mini-label">Đạt kế hoạch (${s.selectedDaysCount} ngày)</div>
         <div class="kpi-mini-val" style="color:${s.cumRate >= 1 ? '#15803d' : '#c00000'}">${fmtPct2(s.cumRate)}</div>
         <div class="kpi-mini-sub">Chênh lệch: ${s.cumDiff >= 0 ? '+' : ''}${fmtInt(s.cumDiff)} kg</div>
       </div>
@@ -703,9 +742,9 @@
 
     el.kpiTargetVal.textContent = fmtInt(s.dailyTarget);
 
-    const rowsHtml = s.days
+    const rowsHtml = s.displayDays
       .map((d) => {
-        const isFuture = d.day > state.cutoffDay;
+        const isFuture = !d.inRange;
         const c1 = d.shifts[sh1];
         const c2 = d.shifts[sh2];
         const c3 = d.shifts[sh3];
@@ -768,10 +807,11 @@
 
   function renderAnalytics() {
     const s = state.summary;
-    const activeDays = s.days.filter((d) => d.day <= state.cutoffDay);
+    const chartDays = s.displayDays;
+    const activeDays = chartDays.filter((d) => d.inRange);
     const maxVal = Math.max(s.dailyTarget * 1.15, ...activeDays.map((d) => d.totalSL), 1000);
 
-    el.chartDailyHint.textContent = `Đường nét đứt: Kế hoạch ${fmtInt(s.dailyTarget)} kg/ngày`;
+    el.chartDailyHint.textContent = `Khoảng ngày ${s.fromDay}–${s.cutoffDay} • Đường nét đứt: Kế hoạch ${fmtInt(s.dailyTarget)} kg/ngày`;
 
     const svgW = 980;
     const svgH = 290;
@@ -781,8 +821,8 @@
     const padB = 34;
     const plotW = svgW - padL - padR;
     const plotH = svgH - padT - padB;
-    const step = plotW / s.days.length;
-    const barW = Math.max(10, Math.min(22, step * 0.68));
+    const step = plotW / Math.max(1, chartDays.length);
+    const barW = Math.max(10, Math.min(36, step * 0.68));
 
     const yFor = (val) => padT + plotH - (val / maxVal) * plotH;
     const targetY = yFor(s.dailyTarget);
@@ -797,11 +837,11 @@
       `;
     }
 
-    const bars = s.days
+    const bars = chartDays
       .map((d, idx) => {
         const cx = padL + idx * step + step / 2;
         const x = cx - barW / 2;
-        if (d.day > state.cutoffDay || d.totalSL <= 0) {
+        if (!d.inRange || d.totalSL <= 0) {
           return `<text x="${cx}" y="${svgH - 12}" text-anchor="middle" font-size="10.5" fill="#94a3b8">${d.day}</text>`;
         }
         const y = yFor(d.totalSL);
@@ -936,6 +976,10 @@
       if (dayFilter !== 'ALL') {
         const dNum = Number(dayFilter);
         if (r.tDay !== dNum && r.uDay !== dNum) continue;
+      } else {
+        const in1 = r.tDay >= state.fromDay && r.tDay <= state.cutoffDay;
+        const in2 = r.isSplit && r.uDay >= state.fromDay && r.uDay <= state.cutoffDay;
+        if (!in1 && !in2) continue;
       }
       filtered.push(r);
       if (filtered.length >= 500) break;
@@ -1013,19 +1057,28 @@
   }
 
   function populateDropdowns() {
+    el.selFromDay.innerHTML = '';
     el.selCutoffDay.innerHTML = '';
-    el.selAuditDay.innerHTML = '<option value="ALL">Tất cả các ngày</option>';
+    el.selAuditDay.innerHTML = '<option value="ALL">Trong khoảng đã chọn</option>';
     for (let d = 1; d <= state.daysInMonth; d++) {
-      const opt1 = document.createElement('option');
-      opt1.value = String(d);
-      opt1.textContent = `Ngày ${d}`;
-      el.selCutoffDay.appendChild(opt1);
+      const optFrom = document.createElement('option');
+      optFrom.value = String(d);
+      optFrom.textContent = `Ngày ${d}`;
+      el.selFromDay.appendChild(optFrom);
 
-      const opt2 = document.createElement('option');
-      opt2.value = String(d);
-      opt2.textContent = `Ngày ${d}`;
-      el.selAuditDay.appendChild(opt2);
+      const optTo = document.createElement('option');
+      optTo.value = String(d);
+      optTo.textContent = `Ngày ${d}`;
+      el.selCutoffDay.appendChild(optTo);
+
+      const optAudit = document.createElement('option');
+      optAudit.value = String(d);
+      optAudit.textContent = `Ngày ${d}`;
+      el.selAuditDay.appendChild(optAudit);
     }
+    el.selFromDay.value = String(state.fromDay);
+    el.selFromDay.disabled = false;
+
     el.selCutoffDay.value = String(state.cutoffDay);
     el.selCutoffDay.disabled = false;
 
@@ -1043,6 +1096,7 @@
     const [sh1, sh2, sh3] = s.shifts;
     const mm = String(state.month).padStart(2, '0');
     const title = el.reportTitle.textContent;
+    const rangePhrase = getRangePhrase();
 
     const aoa = [
       [title],
@@ -1057,8 +1111,8 @@
         'Ngày',
         'TĐ SL',
         'TĐ TG',
-        `SL lũy kế chênh lệch so với kế hoạch đến ngày ${state.cutoffDay}`,
-        `Tỷ lệ hoàn thành kế hoạch đến ngày ${state.cutoffDay}`,
+        `SL lũy kế chênh lệch so với kế hoạch ${rangePhrase}`,
+        `Tỷ lệ hoàn thành kế hoạch ${rangePhrase}`,
         'Kế hoạch SL/ngày',
         '',
       ],
@@ -1075,8 +1129,8 @@
       ],
     ];
 
-    for (const d of s.days) {
-      const active = d.day <= state.cutoffDay;
+    for (const d of s.displayDays) {
+      const active = d.inRange;
       const c1 = d.shifts[sh1];
       const c2 = d.shifts[sh2];
       const c3 = d.shifts[sh3];
@@ -1133,7 +1187,7 @@
     setFmt(2, 16, '#,##0');
     setFmt(2, 17, '0.00%');
     setFmt(2, 18, '#,##0');
-    for (let i = 0; i < s.days.length; i++) {
+    for (let i = 0; i < s.displayDays.length; i++) {
       const r = 3 + i;
       setFmt(r, 14, '0.0%');
       setFmt(r, 15, '0.0%');
@@ -1141,10 +1195,16 @@
       setFmt(r, 17, '0%');
     }
 
+    const rangeSuffix =
+      state.fromDay > 1 || state.cutoffDay < state.daysInMonth
+        ? `_ngay_${state.fromDay}-${state.cutoffDay}`
+        : '';
+    const fileOut = `SL_${s.factory}_${mm}_${state.year}${rangeSuffix}.xlsx`;
+
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, `SL ${s.factory}`);
-    XLSX.writeFile(wb, `SL_${s.factory}_${mm}_${state.year}.xlsx`);
-    showToast(`Đã xuất file SL_${s.factory}_${mm}_${state.year}.xlsx`);
+    XLSX.writeFile(wb, fileOut);
+    showToast(`Đã xuất file ${fileOut}`);
   }
 
   async function copyTableToClipboard() {
@@ -1152,6 +1212,7 @@
     const s = state.summary;
     const t = s.totals;
     const [sh1, sh2, sh3] = s.shifts;
+    const rangePhrase = getRangePhrase();
     const lines = [];
     lines.push([el.reportTitle.textContent].join('\t'));
     lines.push([
@@ -1161,10 +1222,10 @@
       `${sh3} Xeo`, `${sh3} Màu`, `${sh3} Tổng`,
       'Tổng SL', 'Tổng Xeo', 'Tổng màu',
       'Ngày', 'TĐ SL', 'TĐ TG',
-      `Tỷ lệ HT đến ngày ${state.cutoffDay}`, 'Chênh lệch ngày', ''
+      `Tỷ lệ HT ${rangePhrase}`, 'Chênh lệch ngày', ''
     ].join('\t'));
 
-    for (const d of s.days) {
+    for (const d of s.displayDays) {
       const c1 = d.shifts[sh1];
       const c2 = d.shifts[sh2];
       const c3 = d.shifts[sh3];
@@ -1257,6 +1318,7 @@
     state.year = result.year;
     state.month = result.month;
     state.daysInMonth = result.daysInMonth;
+    state.fromDay = 1;
     state.cutoffDay = result.maxDataDay;
 
     state.monthlyTarget = loadFactoryTarget(state.factory);
@@ -1274,6 +1336,7 @@
       year: state.year,
       month: state.month,
       daysInMonth: state.daysInMonth,
+      fromDay: state.fromDay,
       cutoffDay: state.cutoffDay,
     });
 
@@ -1351,8 +1414,21 @@
       el.inpMonthlyTarget.value = fmtInt(state.monthlyTarget);
     });
 
+    el.selFromDay.addEventListener('change', () => {
+      state.fromDay = Number(el.selFromDay.value) || 1;
+      if (state.fromDay > state.cutoffDay) {
+        state.cutoffDay = state.fromDay;
+        el.selCutoffDay.value = String(state.cutoffDay);
+      }
+      renderAll();
+    });
+
     el.selCutoffDay.addEventListener('change', () => {
       state.cutoffDay = Number(el.selCutoffDay.value) || state.daysInMonth;
+      if (state.cutoffDay < state.fromDay) {
+        state.fromDay = state.cutoffDay;
+        el.selFromDay.value = String(state.fromDay);
+      }
       renderAll();
     });
 
@@ -1394,6 +1470,7 @@
       state.year = cached.year;
       state.month = cached.month;
       state.daysInMonth = cached.daysInMonth;
+      state.fromDay = cached.fromDay || 1;
       state.cutoffDay = cached.cutoffDay;
       state.monthlyTarget = loadFactoryTarget(state.factory);
       el.inpMonthlyTarget.value = fmtInt(state.monthlyTarget);
