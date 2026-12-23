@@ -12,6 +12,7 @@
   const FACTORY_CONFIG = {
     PM1: { id: 'PM1', shifts: ['A', 'B', 'C'] },
     PM2: { id: 'PM2', shifts: ['A2', 'B2', 'C2'] },
+    ALL: { id: 'PM1+PM2', shifts: ['A', 'B', 'C'] },
   };
 
   const state = {
@@ -19,6 +20,10 @@
     loadedAt: '',
     rows: [],
     detectedFactory: 'PM2',
+    hasBothFactories: false,
+    unparsedHourCount: 0,
+    skippedCaNoteCount: 0,
+    skippedCaNoteRows: [],
     factoryOverride: 'AUTO',
     factory: 'PM2',
     shifts: FACTORY_CONFIG.PM2.shifts,
@@ -94,6 +99,20 @@
   function fmtNonZeroInt(n) {
     if (!Number.isFinite(n) || Math.round(n) <= 0) return '';
     return Math.round(n).toLocaleString('de-DE');
+  }
+
+  function fmtDec1(n) {
+    if (!Number.isFinite(n)) return '';
+    const rounded = Math.round(n * 10) / 10;
+    return rounded.toLocaleString('de-DE', {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
+    });
+  }
+
+  function fmtNonZeroDec1(n) {
+    if (!Number.isFinite(n) || Math.round(n * 10) <= 0) return '';
+    return fmtDec1(n);
   }
 
   function fmtPct0(ratio) {
@@ -185,14 +204,16 @@
     const s = String(raw).trim();
     if (!s || s === '0') return null;
 
-    // dd/mm/yyyy or dd-mm-yyyy
+    // dd/mm/yyyy or dd-mm-yyyy (with fallback if mm/dd/yyyy US format)
     let m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
     if (m) {
-      return {
-        day: Number(m[1]),
-        month: Number(m[2]),
-        year: Number(m[3]),
-      };
+      const p1 = Number(m[1]);
+      const p2 = Number(m[2]);
+      const yr = Number(m[3]);
+      if (p2 > 12 && p1 <= 12) {
+        return { day: p2, month: p1, year: yr };
+      }
+      return { day: p1, month: p2, year: yr };
     }
 
     // yyyy-mm-dd
@@ -215,26 +236,91 @@
   }
 
   // Parse Giờ sản xuất -> 24h hour (0..23) matching NSXT!I..S
+  // Supports both AM/PM and SA/CH (prefix/suffix, periods, seconds, Excel numbers, Date, ISO, 24h)
   function parseProductionHour(raw) {
     if (raw === null || raw === undefined || raw === '') return null;
 
     if (typeof raw === 'number' && Number.isFinite(raw)) {
-      const frac = raw - Math.floor(raw);
+      const frac = ((raw % 1) + 1) % 1;
       return Math.floor(frac * 24 + 1e-6) % 24;
     }
 
-    const s = String(raw).trim().toUpperCase();
+    if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
+      return raw.getHours();
+    }
+
+    let s = String(raw)
+      .replace(/[\u00A0\u202F\u200B]/g, ' ')
+      .trim()
+      .toUpperCase();
     if (!s || s === '0') return null;
 
-    const m = s.match(/^(\d{1,2}):(\d{1,2})(?::\d{1,2})?\s*(SA|CH|AM|PM)?$/i);
-    if (!m) return null;
+    // Pure numeric Excel serial string (e.g. "0.291666" or "46358.0208")
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const num = Number(s);
+      if (Number.isFinite(num)) {
+        const frac = ((num % 1) + 1) % 1;
+        return Math.floor(frac * 24 + 1e-6) % 24;
+      }
+    }
 
-    let h = Number(m[1]);
-    const suffix = (m[3] || '').toUpperCase();
-    if (suffix === 'SA' || suffix === 'AM') {
+    // ISO datetime string e.g. "1899-12-30T00:15:00"
+    const isoMatch = s.match(/T(\d{1,2}):(\d{1,2})(?::\d{1,2})?/);
+    if (isoMatch) {
+      const hIso = Number(isoMatch[1]);
+      if (hIso >= 0 && hIso <= 24) return hIso % 24;
+    }
+
+    // Strip leading date if present (e.g. "22/12/2026 12:15:00 AM")
+    s = s.replace(/^\d{1,4}[/-]\d{1,2}[/-]\d{1,4}\s+/, '').trim();
+    // Normalize A.M. / P.M. / S.A. / C.H. -> AM / PM / SA / CH
+    s = s
+      .replace(/\b([AP])\.?\s*M\.?(?=\s|$|\d)/g, '$1M')
+      .replace(/\b(S\.?\s*A|C\.?\s*H)\.?(?=\s|$|\d)/g, (m) => m.replace(/[.\s]/g, ''));
+
+    let hStr = null;
+    let suffix = '';
+
+    let m = s.match(
+      /^(\d{1,2})\s*[:HG]\s*(\d{1,2})(?:\s*[:.]\s*\d{1,2}(?:\.\d+)?)?\s*(SA|CH|AM|PM|SÁNG|SANG|TRƯA|TRUA|CHIỀU|CHIEU|TỐI|TOI|ĐÊM|DEM)?$/i
+    );
+    if (m) {
+      hStr = m[1];
+      suffix = (m[3] || '').toUpperCase();
+    } else {
+      m = s.match(
+        /^(SA|CH|AM|PM|SÁNG|SANG|TRƯA|TRUA|CHIỀU|CHIEU|TỐI|TOI|ĐÊM|DEM)\s*(\d{1,2})\s*[:HG]\s*(\d{1,2})(?:\s*[:.]\s*\d{1,2}(?:\.\d+)?)?$/i
+      );
+      if (m) {
+        suffix = m[1].toUpperCase();
+        hStr = m[2];
+      }
+    }
+
+    if (hStr === null) return null;
+    let h = Number(hStr);
+    if (!Number.isFinite(h) || h < 0 || h > 24) return null;
+
+    if (
+      suffix === 'SA' ||
+      suffix === 'AM' ||
+      suffix === 'SÁNG' ||
+      suffix === 'SANG' ||
+      suffix === 'ĐÊM' ||
+      suffix === 'DEM'
+    ) {
       if (h === 12) h = 0;
-    } else if (suffix === 'CH' || suffix === 'PM') {
-      if (h !== 12) h += 12;
+    } else if (
+      suffix === 'CH' ||
+      suffix === 'PM' ||
+      suffix === 'CHIỀU' ||
+      suffix === 'CHIEU' ||
+      suffix === 'TỐI' ||
+      suffix === 'TOI' ||
+      suffix === 'TRƯA' ||
+      suffix === 'TRUA'
+    ) {
+      if (h !== 12 && h < 12) h += 12;
     }
     return h % 24;
   }
@@ -305,7 +391,7 @@
   }
 
   function formatShiftName(baseShift, factoryId) {
-    return factoryId === 'PM1' ? baseShift : `${baseShift}2`;
+    return factoryId === 'PM2' ? `${baseShift}2` : baseShift;
   }
 
   // Parse workbook with SheetJS
@@ -358,6 +444,11 @@
     const idxHour = colMap['gio san xuat'];
 
     const parsed = [];
+    const skippedCaNoteRows = [];
+    let unparsedHourCount = 0;
+    let skippedCaNoteCount = 0;
+    let hasPM1 = false;
+    let hasPM2 = false;
 
     for (let r = headerIdx + 1; r < aoa.length; r++) {
       const row = aoa[r];
@@ -367,19 +458,55 @@
       const dt = parseExcelDate(row[idxDate]);
       if (!dt) continue;
 
-      const hour = parseProductionHour(row[idxHour]);
-      const caNote = String(row[idxCaNote] ?? '').trim().toUpperCase();
-      const parsedShift = parseSplitShift(caNote);
-      if (!parsedShift) continue;
-
-      const caRaw = idxCa !== undefined ? String(row[idxCa] ?? '').trim() : '';
-      const { caNum, hasCaPrefix } = parseCaField(caRaw);
+      const rawHour = idxHour !== undefined ? row[idxHour] : '';
+      const hour = parseProductionHour(rawHour);
 
       const paperRaw = String(row[idxPaper] ?? '').trim().toUpperCase();
       const paperType = paperRaw === 'MEDIUM' ? 'medium' : paperRaw === 'TESTLINER' ? 'testliner' : '';
       if (!paperType) continue;
 
+      const caNote = String(row[idxCaNote] ?? '').trim().toUpperCase();
+      const parsedShift = parseSplitShift(caNote);
+      const caRaw = idxCa !== undefined ? String(row[idxCa] ?? '').trim() : '';
       const machine = idxMachine !== undefined ? String(row[idxMachine] ?? '').trim().toUpperCase() : '';
+      if (!parsedShift) {
+        if (caNote) {
+          skippedCaNoteCount += 1;
+          skippedCaNoteRows.push({
+            rowNum: r + 1,
+            code: idxCode !== undefined ? String(row[idxCode] ?? '').trim() : '',
+            grade: idxGrade !== undefined ? String(row[idxGrade] ?? '').trim() : '',
+            gsm: idxGsm !== undefined ? parseGsm(row[idxGsm]) : 0,
+            machine,
+            caRaw,
+            caNote,
+            weight,
+            paperType,
+            dayIn: dt.day,
+            month: dt.month,
+            hourStr: idxHour !== undefined ? String(row[idxHour] ?? '').trim() : '',
+          });
+        }
+        continue;
+      }
+
+      if (idxHour !== undefined && rawHour !== '' && rawHour !== 0 && String(rawHour).trim() !== '0' && hour === null) {
+        unparsedHourCount += 1;
+      }
+
+      const { caNum, hasCaPrefix } = parseCaField(caRaw);
+      const rowFactory =
+        machine === '1' || machine === 'PM1'
+          ? 'PM1'
+          : machine === '2' || machine === 'PM2'
+          ? 'PM2'
+          : parsedShift.hasSuffix2
+          ? 'PM2'
+          : hasCaPrefix
+          ? 'PM1'
+          : '';
+      if (rowFactory === 'PM1') hasPM1 = true;
+      else if (rowFactory === 'PM2') hasPM2 = true;
 
       // NSXT!U = IF(S > 6, R, R - 1)
       const uDay = hour === null ? dt.day : hour > 6 ? dt.day : dt.day - 1;
@@ -394,6 +521,7 @@
         grade: idxGrade !== undefined ? String(row[idxGrade] ?? '').trim() : '',
         gsm: idxGsm !== undefined ? parseGsm(row[idxGsm]) : 0,
         machine,
+        rowFactory,
         caRaw,
         caNum,
         hasCaPrefix,
@@ -420,6 +548,7 @@
     }
 
     const detectedFactory = detectFactory(parsed);
+    const hasBothFactories = hasPM1 && hasPM2;
 
     // Detect main Year & Month by majority
     const ymCounts = new Map();
@@ -449,6 +578,10 @@
     return {
       rows: parsed,
       detectedFactory,
+      hasBothFactories,
+      unparsedHourCount,
+      skippedCaNoteCount,
+      skippedCaNoteRows,
       year,
       month,
       daysInMonth,
@@ -476,14 +609,24 @@
       : `từ ngày ${state.fromDay} đến ngày ${state.cutoffDay}`;
   }
 
+  function getActiveRows() {
+    const factory = getActiveFactory();
+    if (state.hasBothFactories && factory !== 'ALL') {
+      return state.rows.filter((r) => !r.rowFactory || r.rowFactory === factory);
+    }
+    return state.rows;
+  }
+
   // Exact calculation engine replicating NSXT -> SL thang -> SL PM2 (for both PM1 & PM2)
   function computeSummary() {
     const factory = getActiveFactory();
     const shifts = FACTORY_CONFIG[factory].shifts;
+    const displayFactory = FACTORY_CONFIG[factory].id;
     state.factory = factory;
     state.shifts = shifts;
 
-    const { rows, daysInMonth, fromDay, cutoffDay, monthlyTarget } = state;
+    const { daysInMonth, fromDay, cutoffDay, monthlyTarget } = state;
+    const activeRows = getActiveRows();
     const safeFrom = Math.max(1, Math.min(fromDay, daysInMonth));
     const safeTo = Math.max(safeFrom, Math.min(cutoffDay, daysInMonth));
     state.fromDay = safeFrom;
@@ -533,7 +676,7 @@
       g.total += w;
     };
 
-    for (const item of rows) {
+    for (const item of activeRows) {
       const s1 = formatShiftName(item.baseShift1, factory);
       const s2 = item.baseShift2 ? formatShiftName(item.baseShift2, factory) : '';
 
@@ -615,7 +758,8 @@
     const grades = Array.from(gradeMap.values()).sort((a, b) => b.total - a.total);
 
     state.summary = {
-      factory,
+      factory: displayFactory,
+      rawFactory: factory,
       shifts,
       fromDay: safeFrom,
       cutoffDay: safeTo,
@@ -627,7 +771,7 @@
       plannedToCutoff: plannedInRange,
       cumDiff,
       cumRate,
-      rollCount: rows.length,
+      rollCount: activeRows.length,
       grades,
     };
   }
@@ -652,10 +796,11 @@
     computeSummary();
 
     const { factory, shifts } = state.summary;
+    const s = state.summary;
     const mm = String(state.month).padStart(2, '0');
     const rangePhrase = getRangePhrase();
 
-    el.brandBadge.textContent = factory;
+    el.brandBadge.textContent = s.rawFactory === 'ALL' ? 'PM' : factory;
     el.brandBadge.classList.toggle('pm1', factory === 'PM1');
     el.appMainTitle.textContent = `THỐNG KÊ SẢN LƯỢNG & TIẾN ĐỘ ${factory}`;
     el.reportTitle.textContent =
@@ -688,12 +833,35 @@
         ? `Tính đến ngày ${s.cutoffDay}/${mm} (${s.selectedDaysCount} ngày)`
         : `Từ ngày ${s.fromDay} đến ${s.cutoffDay}/${mm} (${s.selectedDaysCount} ngày)`;
 
+    const extraBadges = [];
+    if (state.hasBothFactories) {
+      extraBadges.push(`<span class="meta-badge">File gồm cả PM1 &amp; PM2</span>`);
+    }
+    if (state.unparsedHourCount > 0) {
+      extraBadges.push(`<span class="meta-badge warn">⚠️ ${fmtInt(state.unparsedHourCount)} cuộn chưa rõ Giờ SX</span>`);
+    }
+    if (state.skippedCaNoteCount > 0) {
+      extraBadges.push(
+        `<button type="button" id="btnViewSkippedCa" class="meta-badge warn clickable" title="Bấm để xem mã cuộn bị bỏ qua">⚠️ ${fmtInt(state.skippedCaNoteCount)} cuộn bỏ qua (sai Ghi chú Ca) — Xem mã cuộn</button>`
+      );
+    }
+
     el.sheetMetaBadges.innerHTML = `
       <span class="meta-badge">${s.factory} (${s.shifts.join(' / ')})</span>
       <span class="meta-badge">Kế hoạch tháng: ${fmtInt(state.monthlyTarget)} kg</span>
       <span class="meta-badge">${rangeBadge}</span>
       <span class="meta-badge">${fmtInt(s.rollCount)} cuộn</span>
+      ${extraBadges.join('')}
     `;
+
+    const btnSkipped = document.getElementById('btnViewSkippedCa');
+    if (btnSkipped) {
+      btnSkipped.addEventListener('click', () => {
+        el.selAuditMode.value = 'skipped';
+        renderAuditTable();
+        switchTab('audit');
+      });
+    }
   }
 
   // 4 KPI cards (removed "Ca dẫn đầu" as requested)
@@ -748,26 +916,26 @@
         const c1 = d.shifts[sh1];
         const c2 = d.shifts[sh2];
         const c3 = d.shifts[sh3];
-        const tot1 = fmtNonZeroInt(c1.total);
-        const tot2 = fmtNonZeroInt(c2.total);
-        const tot3 = fmtNonZeroInt(c3.total);
+        const tot1 = fmtNonZeroDec1(c1.total);
+        const tot2 = fmtNonZeroDec1(c2.total);
+        const tot3 = fmtNonZeroDec1(c3.total);
         const arrowCls = d.arrow === '↑' ? 'arrow-up' : d.arrow === '↓' ? 'arrow-down' : '';
 
         return `
           <tr class="${isFuture ? 'row-future' : ''}">
             <td class="cell-day">${d.day}</td>
-            <td>${fmtNonZeroInt(c1.xeo)}</td>
-            <td>${fmtNonZeroInt(c1.mau)}</td>
+            <td>${fmtNonZeroDec1(c1.xeo)}</td>
+            <td>${fmtNonZeroDec1(c1.mau)}</td>
             <td class="cell-ca-total ${tot1 ? 'cell-yellow' : ''}">${tot1}</td>
-            <td>${fmtNonZeroInt(c2.xeo)}</td>
-            <td>${fmtNonZeroInt(c2.mau)}</td>
+            <td>${fmtNonZeroDec1(c2.xeo)}</td>
+            <td>${fmtNonZeroDec1(c2.mau)}</td>
             <td class="cell-ca-total ${tot2 ? 'cell-yellow' : ''}">${tot2}</td>
-            <td>${fmtNonZeroInt(c3.xeo)}</td>
-            <td>${fmtNonZeroInt(c3.mau)}</td>
+            <td>${fmtNonZeroDec1(c3.xeo)}</td>
+            <td>${fmtNonZeroDec1(c3.mau)}</td>
             <td class="cell-ca-total ${tot3 ? 'cell-yellow' : ''}">${tot3}</td>
-            <td class="cell-total-sl">${fmtNonZeroInt(d.totalSL)}</td>
-            <td>${fmtNonZeroInt(d.totalXeo)}</td>
-            <td>${fmtNonZeroInt(d.totalMau)}</td>
+            <td class="cell-total-sl">${fmtNonZeroDec1(d.totalSL)}</td>
+            <td>${fmtNonZeroDec1(d.totalXeo)}</td>
+            <td>${fmtNonZeroDec1(d.totalMau)}</td>
             <td class="cell-day">${d.day}</td>
             <td class="cell-td">${fmtPct1(d.tdSL)}</td>
             <td class="cell-td">${fmtPct1(d.tdTG)}</td>
@@ -788,18 +956,18 @@
     el.pm2Tfoot.innerHTML = `
       <tr>
         <td class="foot-blank"></td>
-        <td>${fmtInt(t1.xeo)}</td>
-        <td class="foot-green">${fmtInt(t1.mau)}</td>
-        <td class="foot-red">${fmtInt(t1.total)}</td>
-        <td>${fmtInt(t2.xeo)}</td>
-        <td>${fmtInt(t2.mau)}</td>
-        <td class="foot-red">${fmtInt(t2.total)}</td>
-        <td>${fmtInt(t3.xeo)}</td>
-        <td>${fmtInt(t3.mau)}</td>
-        <td class="foot-red">${fmtInt(t3.total)}</td>
-        <td class="foot-grand">${fmtInt(t.totalSL)}</td>
-        <td>${fmtInt(t.totalXeo)}</td>
-        <td>${fmtInt(t.totalMau)}</td>
+        <td>${fmtDec1(t1.xeo)}</td>
+        <td class="foot-green">${fmtDec1(t1.mau)}</td>
+        <td class="foot-red">${fmtDec1(t1.total)}</td>
+        <td>${fmtDec1(t2.xeo)}</td>
+        <td class="foot-green">${fmtDec1(t2.mau)}</td>
+        <td class="foot-red">${fmtDec1(t2.total)}</td>
+        <td>${fmtDec1(t3.xeo)}</td>
+        <td class="foot-green">${fmtDec1(t3.mau)}</td>
+        <td class="foot-red">${fmtDec1(t3.total)}</td>
+        <td class="foot-grand">${fmtDec1(t.totalSL)}</td>
+        <td>${fmtDec1(t.totalXeo)}</td>
+        <td>${fmtDec1(t.totalMau)}</td>
         <td class="foot-blank" colspan="6"></td>
       </tr>
     `;
@@ -967,8 +1135,80 @@
     const dayFilter = el.selAuditDay.value;
     const factory = state.factory;
 
+    if (mode === 'skipped') {
+      const allSkipped = state.skippedCaNoteRows || [];
+      if (!allSkipped.length) {
+        if (state.skippedCaNoteCount > 0) {
+          el.auditTableWrap.innerHTML = `
+            <div style="padding:24px;color:#92400e;background:#fffbeb;text-align:center;">
+              <p style="margin:0 0 10px;">
+                Phát hiện <strong>${fmtInt(state.skippedCaNoteCount)} cuộn</strong> bị bỏ qua (sai Ghi chú Ca), nhưng dữ liệu này đang được mở từ bộ nhớ đệm bản cũ nên chưa lưu danh sách mã cuộn.
+              </p>
+              <button type="button" id="btnReloadSkippedFile" class="btn btn-primary">
+                📂 Chọn lại file Excel để xem mã cuộn
+              </button>
+            </div>
+          `;
+          const btnReload = document.getElementById('btnReloadSkippedFile');
+          if (btnReload) btnReload.addEventListener('click', () => el.fileInput.click());
+        } else {
+          el.auditTableWrap.innerHTML = `<div style="padding:20px;color:#64748b;text-align:center;">Không có cuộn nào bị bỏ qua do sai Ghi chú Ca.</div>`;
+        }
+        return;
+      }
+      const skippedRows =
+        dayFilter === 'ALL'
+          ? allSkipped
+          : allSkipped.filter((r) => r.dayIn === Number(dayFilter));
+      if (!skippedRows.length) {
+        el.auditTableWrap.innerHTML = `<div style="padding:20px;color:#64748b;text-align:center;">Không có cuộn sai Ghi chú Ca nào trong ngày ${escapeHtml(dayFilter)}.</div>`;
+        return;
+      }
+      el.auditTableWrap.innerHTML = `
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Dòng</th>
+              <th>Mã cuộn</th>
+              <th>Máy</th>
+              <th>Loại</th>
+              <th>Giấy</th>
+              <th class="num">Trọng lượng</th>
+              <th>Ngày NK</th>
+              <th>Giờ SX</th>
+              <th>CA</th>
+              <th>Ghi chú Ca (lỗi)</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${skippedRows
+              .map(
+                (r) => `
+                <tr>
+                  <td>${r.rowNum}</td>
+                  <td><code>${escapeHtml(r.code || '-')}</code></td>
+                  <td>${escapeHtml(r.machine ? 'PM' + r.machine : '-')}</td>
+                  <td>${escapeHtml(r.grade)} ${r.gsm || ''}</td>
+                  <td>${r.paperType === 'medium' ? 'Xeo' : 'Màu'}</td>
+                  <td class="num"><strong>${fmtDec1(r.weight)}</strong></td>
+                  <td>${String(r.dayIn).padStart(2, '0')}/${String(r.month).padStart(2, '0')}</td>
+                  <td>${escapeHtml(r.hourStr)}</td>
+                  <td>${escapeHtml(r.caRaw || '-')}</td>
+                  <td><span class="tag tag-split">${escapeHtml(r.caNote)}</span></td>
+                </tr>
+              `
+              )
+              .join('')}
+          </tbody>
+        </table>
+      `;
+      return;
+    }
+
+    const activeRows = getActiveRows();
+
     const filtered = [];
-    for (const r of state.rows) {
+    for (const r of activeRows) {
       const isEarly = r.uDay !== r.dayIn;
       if (mode === 'special' && !r.isSplit && !isEarly) continue;
       if (mode === 'split' && !r.isSplit) continue;
@@ -1017,7 +1257,7 @@
               const tag = r.isSplit
                 ? `<span class="tag tag-split">Chia % (${r.pct1}% ${s1} → Ng.${r.tDay} | ${100 - r.pct1}% ${s2} → Ng.${r.uDay})</span>`
                 : isEarly
-                ? `<span class="tag tag-early">00–06h SA lùi ngày (${r.dayIn} → ${r.uDay})</span>`
+                ? `<span class="tag tag-early">00–06h (SA/AM) lùi ngày (${r.dayIn} → ${r.uDay})</span>`
                 : `<span class="tag tag-normal">Thường</span>`;
               return `
                 <tr>
@@ -1084,6 +1324,8 @@
 
     const autoOpt = el.selFactoryOverride.querySelector('option[value="AUTO"]');
     if (autoOpt) autoOpt.textContent = `Tự nhận diện (${state.detectedFactory})`;
+    const allOpt = el.selFactoryOverride.querySelector('option[value="ALL"]');
+    if (allOpt) allOpt.hidden = !state.hasBothFactories;
     el.selFactoryOverride.value = state.factoryOverride;
     el.selFactoryOverride.disabled = false;
   }
@@ -1199,7 +1441,8 @@
       state.fromDay > 1 || state.cutoffDay < state.daysInMonth
         ? `_ngay_${state.fromDay}-${state.cutoffDay}`
         : '';
-    const fileOut = `SL_${s.factory}_${mm}_${state.year}${rangeSuffix}.xlsx`;
+    const safeFactoryName = s.factory.replace(/\+/g, '_');
+    const fileOut = `SL_${safeFactoryName}_${mm}_${state.year}${rangeSuffix}.xlsx`;
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, `SL ${s.factory}`);
@@ -1231,10 +1474,10 @@
       const c3 = d.shifts[sh3];
       lines.push([
         d.day,
-        fmtNonZeroInt(c1.xeo), fmtNonZeroInt(c1.mau), fmtNonZeroInt(c1.total),
-        fmtNonZeroInt(c2.xeo), fmtNonZeroInt(c2.mau), fmtNonZeroInt(c2.total),
-        fmtNonZeroInt(c3.xeo), fmtNonZeroInt(c3.mau), fmtNonZeroInt(c3.total),
-        fmtNonZeroInt(d.totalSL), fmtNonZeroInt(d.totalXeo), fmtNonZeroInt(d.totalMau),
+        fmtNonZeroDec1(c1.xeo), fmtNonZeroDec1(c1.mau), fmtNonZeroDec1(c1.total),
+        fmtNonZeroDec1(c2.xeo), fmtNonZeroDec1(c2.mau), fmtNonZeroDec1(c2.total),
+        fmtNonZeroDec1(c3.xeo), fmtNonZeroDec1(c3.mau), fmtNonZeroDec1(c3.total),
+        fmtNonZeroDec1(d.totalSL), fmtNonZeroDec1(d.totalXeo), fmtNonZeroDec1(d.totalMau),
         d.day, fmtPct1(d.tdSL), fmtPct1(d.tdTG),
         d.cumRate !== null ? fmtPct2(d.cumRate) : '',
         d.dayDelta !== null ? fmtPct0(d.dayDelta) : '',
@@ -1247,10 +1490,10 @@
     const t3 = t.shifts[sh3];
     lines.push([
       'TỔNG',
-      fmtInt(t1.xeo), fmtInt(t1.mau), fmtInt(t1.total),
-      fmtInt(t2.xeo), fmtInt(t2.mau), fmtInt(t2.total),
-      fmtInt(t3.xeo), fmtInt(t3.mau), fmtInt(t3.total),
-      fmtInt(t.totalSL), fmtInt(t.totalXeo), fmtInt(t.totalMau),
+      fmtDec1(t1.xeo), fmtDec1(t1.mau), fmtDec1(t1.total),
+      fmtDec1(t2.xeo), fmtDec1(t2.mau), fmtDec1(t2.total),
+      fmtDec1(t3.xeo), fmtDec1(t3.mau), fmtDec1(t3.total),
+      fmtDec1(t.totalSL), fmtDec1(t.totalXeo), fmtDec1(t.totalMau),
     ].join('\t'));
 
     try {
@@ -1312,6 +1555,10 @@
     state.loadedAt = nowStr;
     state.rows = result.rows;
     state.detectedFactory = result.detectedFactory;
+    state.hasBothFactories = Boolean(result.hasBothFactories);
+    state.unparsedHourCount = result.unparsedHourCount || 0;
+    state.skippedCaNoteCount = result.skippedCaNoteCount || 0;
+    state.skippedCaNoteRows = result.skippedCaNoteRows || [];
     state.factoryOverride = 'AUTO';
     state.factory = result.detectedFactory;
     state.shifts = FACTORY_CONFIG[result.detectedFactory].shifts;
@@ -1332,6 +1579,10 @@
       loadedAt: state.loadedAt,
       rows: state.rows,
       detectedFactory: state.detectedFactory,
+      hasBothFactories: state.hasBothFactories,
+      unparsedHourCount: state.unparsedHourCount,
+      skippedCaNoteCount: state.skippedCaNoteCount,
+      skippedCaNoteRows: state.skippedCaNoteRows,
       factoryOverride: state.factoryOverride,
       year: state.year,
       month: state.month,
@@ -1340,7 +1591,8 @@
       cutoffDay: state.cutoffDay,
     });
 
-    showToast(`Nhận diện ${state.factory}: Đã tổng hợp ${fmtInt(result.rows.length)} cuộn từ "${fileName}"`);
+    const bothHint = state.hasBothFactories ? ' (file có cả PM1 & PM2, đang lọc theo ' + state.factory + ')' : '';
+    showToast(`Nhận diện ${state.factory}: Đã tổng hợp ${fmtInt(state.summary.rollCount)} cuộn từ "${fileName}"${bothHint}`);
     return result;
   }
 
@@ -1464,6 +1716,10 @@
       state.loadedAt = cached.loadedAt;
       state.rows = cached.rows;
       state.detectedFactory = cached.detectedFactory || 'PM2';
+      state.hasBothFactories = Boolean(cached.hasBothFactories);
+      state.unparsedHourCount = cached.unparsedHourCount || 0;
+      state.skippedCaNoteCount = cached.skippedCaNoteCount || 0;
+      state.skippedCaNoteRows = cached.skippedCaNoteRows || [];
       state.factoryOverride = cached.factoryOverride || 'AUTO';
       state.factory = getActiveFactory();
       state.shifts = FACTORY_CONFIG[state.factory].shifts;
@@ -1482,6 +1738,7 @@
   window.__PM2_APP__ = {
     state,
     parseWorkbookToRows,
+    parseProductionHour,
     computeSummary,
     handleFile,
     loadBuffer,

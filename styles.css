@@ -377,6 +377,8 @@ code {
   display: flex;
   gap: 8px;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .meta-badge {
@@ -388,6 +390,26 @@ code {
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
+}
+
+.meta-badge.warn {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+
+.meta-badge.clickable {
+  cursor: pointer;
+  font-family: inherit;
+  transition: filter 0.15s ease, transform 0.08s ease;
+}
+
+.meta-badge.clickable:hover {
+  filter: brightness(0.96);
+}
+
+.meta-badge.clickable:active {
+  transform: translateY(1px);
 }
 
 .table-scroll {
