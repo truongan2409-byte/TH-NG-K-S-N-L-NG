@@ -67,8 +67,9 @@
     hdrDiffLabel: document.getElementById('hdrDiffLabel'),
     hdrPctLabel: document.getElementById('hdrPctLabel'),
     kpiDiffVal: document.getElementById('kpiDiffVal'),
-    kpiRateVal: document.getElementById('kpiRateVal'),
     kpiTargetVal: document.getElementById('kpiTargetVal'),
+    lblRemainingTarget: document.getElementById('lblRemainingTarget'),
+    valRemainingTarget: document.getElementById('valRemainingTarget'),
     pm2Tbody: document.getElementById('pm2Tbody'),
     pm2Tfoot: document.getElementById('pm2Tfoot'),
     dailyChartWrap: document.getElementById('dailyChartWrap'),
@@ -676,9 +677,23 @@
       g.total += w;
     };
 
+    const isValidCaForRoll = (item) => {
+      const caNorm = String(item.caRaw ?? '').trim().toUpperCase().replace(/\s+/g, '');
+      const f = factory === 'ALL' ? (item.rowFactory || (item.hasCaPrefix ? 'PM1' : 'PM2')) : factory;
+      if (f === 'PM1') return caNorm === 'CA1' || caNorm === 'CA2' || caNorm === 'CA3';
+      return caNorm === '1' || caNorm === '2' || caNorm === '3';
+    };
+
+    let validCaRollCount = 0;
+
     for (const item of activeRows) {
       const s1 = formatShiftName(item.baseShift1, factory);
       const s2 = item.baseShift2 ? formatShiftName(item.baseShift2, factory) : '';
+
+      // Đếm số cuộn theo ngày sản xuất thực (uDay), Trọng lượng > 0 và cột CA hợp lệ
+      if (item.weight > 0 && item.uDay >= safeFrom && item.uDay <= safeTo && isValidCaForRoll(item)) {
+        validCaRollCount += 1;
+      }
 
       if (!item.isSplit) {
         if (item.tDay === item.uDay && item.tDay >= safeFrom && item.tDay <= safeTo) {
@@ -755,6 +770,9 @@
     const plannedInRange = dailyTarget * selectedDaysCount;
     const cumDiff = totals.totalSL - plannedInRange;
     const cumRate = plannedInRange > 0 ? totals.totalSL / plannedInRange : 0;
+    const remainingDays = Math.max(0, daysInMonth - safeTo);
+    const remainingSL = monthlyTarget - totals.totalSL;
+    const remainingDailyTarget = remainingDays > 0 ? Math.max(0, remainingSL / remainingDays) : null;
     const grades = Array.from(gradeMap.values()).sort((a, b) => b.total - a.total);
 
     state.summary = {
@@ -764,6 +782,9 @@
       fromDay: safeFrom,
       cutoffDay: safeTo,
       selectedDaysCount,
+      remainingDays,
+      remainingSL,
+      remainingDailyTarget,
       days,
       displayDays,
       totals,
@@ -772,6 +793,7 @@
       cumDiff,
       cumRate,
       rollCount: activeRows.length,
+      validCaRollCount,
       grades,
     };
   }
@@ -811,7 +833,7 @@
     el.hdrCa2.textContent = `SL Ca ${shifts[1]}`;
     el.hdrCa3.textContent = `SL Ca ${shifts[2]}`;
     el.hdrDiffLabel.textContent = `SL lũy kế chênh lệch so với kế hoạch ${rangePhrase}`;
-    el.hdrPctLabel.textContent = `Tỷ lệ hoàn thành kế hoạch ${rangePhrase}`;
+    el.hdrPctLabel.innerHTML = 'Tỷ lệ hoàn thành<br />mục tiêu ngày';
 
     renderMeta();
     renderKpiStrip();
@@ -834,9 +856,6 @@
         : `Từ ngày ${s.fromDay} đến ${s.cutoffDay}/${mm} (${s.selectedDaysCount} ngày)`;
 
     const extraBadges = [];
-    if (state.hasBothFactories) {
-      extraBadges.push(`<span class="meta-badge">File gồm cả PM1 &amp; PM2</span>`);
-    }
     if (state.unparsedHourCount > 0) {
       extraBadges.push(`<span class="meta-badge warn">⚠️ ${fmtInt(state.unparsedHourCount)} cuộn chưa rõ Giờ SX</span>`);
     }
@@ -850,7 +869,7 @@
       <span class="meta-badge">${s.factory} (${s.shifts.join(' / ')})</span>
       <span class="meta-badge">Kế hoạch tháng: ${fmtInt(state.monthlyTarget)} kg</span>
       <span class="meta-badge">${rangeBadge}</span>
-      <span class="meta-badge">${fmtInt(s.rollCount)} cuộn</span>
+      <span class="meta-badge">${fmtInt(s.validCaRollCount)} cuộn</span>
       ${extraBadges.join('')}
     `;
 
@@ -905,10 +924,21 @@
     el.kpiDiffVal.textContent = fmtInt(s.cumDiff);
     el.kpiDiffVal.classList.toggle('positive', s.cumDiff >= 0);
 
-    el.kpiRateVal.textContent = fmtPct2(s.cumRate);
-    el.kpiRateVal.classList.toggle('achieved', s.cumRate >= 1);
-
     el.kpiTargetVal.textContent = fmtInt(s.dailyTarget);
+
+    if (s.remainingDays <= 0) {
+      el.lblRemainingTarget.innerHTML = 'SL TB/ngày còn lại<br />cần chạy (Hết tháng)';
+      el.valRemainingTarget.textContent = s.remainingSL <= 0 ? 'Đã hoàn thành' : `Thiếu ${fmtInt(s.remainingSL)} kg`;
+      el.valRemainingTarget.classList.toggle('done', s.remainingSL <= 0);
+    } else if (s.remainingSL <= 0) {
+      el.lblRemainingTarget.innerHTML = `SL TB/ngày còn lại<br />cần chạy (${s.remainingDays} ngày)`;
+      el.valRemainingTarget.textContent = '0 kg/ngày (Đạt KH)';
+      el.valRemainingTarget.classList.add('done');
+    } else {
+      el.lblRemainingTarget.innerHTML = `SL TB/ngày còn lại<br />cần chạy (${s.remainingDays} ngày)`;
+      el.valRemainingTarget.textContent = `${fmtInt(s.remainingDailyTarget)} kg/ngày`;
+      el.valRemainingTarget.classList.remove('done');
+    }
 
     const rowsHtml = s.displayDays
       .map((d) => {
@@ -1354,8 +1384,8 @@
         'TĐ SL',
         'TĐ TG',
         `SL lũy kế chênh lệch so với kế hoạch ${rangePhrase}`,
-        `Tỷ lệ hoàn thành kế hoạch ${rangePhrase}`,
-        'Kế hoạch SL/ngày',
+        'Tỷ lệ hoàn thành mục tiêu ngày',
+        'Mục tiêu SL TB/ngày',
         '',
       ],
       [
@@ -1365,7 +1395,7 @@
         'Xeo', 'Màu', 'Tổng',
         '', '', '', '', '', '',
         Math.round(s.cumDiff),
-        Number(s.cumRate.toFixed(4)),
+        '',
         Math.round(s.dailyTarget),
         '',
       ],
@@ -1417,6 +1447,7 @@
       { s: { r: 1, c: 1 }, e: { r: 1, c: 3 } },
       { s: { r: 1, c: 4 }, e: { r: 1, c: 6 } },
       { s: { r: 1, c: 7 }, e: { r: 1, c: 9 } },
+      { s: { r: 1, c: 17 }, e: { r: 2, c: 17 } },
       { s: { r: 1, c: 18 }, e: { r: 1, c: 19 } },
       { s: { r: 2, c: 18 }, e: { r: 2, c: 19 } },
     ];

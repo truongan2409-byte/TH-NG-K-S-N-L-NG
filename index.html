@@ -107,6 +107,10 @@
         <div class="sheet-header-row">
           <h2 id="reportTitle" class="report-title">SẢN LƯỢNG PM2 11/2026</h2>
           <div class="sheet-meta-badges no-print" id="sheetMetaBadges"></div>
+          <div class="remaining-target-box" id="remainingTargetBox" aria-label="Sản lượng trung bình mỗi ngày còn lại cần chạy">
+            <div class="rem-label" id="lblRemainingTarget">SL TB/ngày còn lại cần chạy</div>
+            <div class="rem-val" id="valRemainingTarget">-</div>
+          </div>
         </div>
 
         <div class="table-scroll">
@@ -125,8 +129,8 @@
                 <th rowspan="2" class="hdr-td">TĐ SL</th>
                 <th rowspan="2" class="hdr-td">TĐ TG</th>
                 <th class="hdr-kpi-label" id="hdrDiffLabel">SL lũy kế chênh lệch so với kế hoạch đến ngày 30</th>
-                <th class="hdr-kpi-label" id="hdrPctLabel">Tỷ lệ hoàn thành kế hoạch đến ngày 30</th>
-                <th colspan="2" class="hdr-kpi-label">Kế hoạch<br />SL/ngày</th>
+                <th rowspan="2" class="hdr-kpi-label hdr-pct-merged" id="hdrPctLabel">Tỷ lệ hoàn thành<br />mục tiêu ngày</th>
+                <th colspan="2" class="hdr-kpi-label">Mục tiêu SL<br />TB/ngày</th>
               </tr>
               <!-- Row 4 in Excel -->
               <tr class="hdr-row-2">
@@ -140,7 +144,6 @@
                 <th class="hdr-sub">Màu</th>
                 <th class="hdr-sub hdr-sub-total">Tổng</th>
                 <th class="kpi-box kpi-diff" id="kpiDiffVal">-</th>
-                <th class="kpi-box kpi-rate" id="kpiRateVal">-</th>
                 <th colspan="2" class="kpi-box kpi-target" id="kpiTargetVal">-</th>
               </tr>
             </thead>
